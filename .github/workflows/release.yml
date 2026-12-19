@@ -1,0 +1,125 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run verification and build without publishing a GitHub Release or PyPI package"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build, verify, and publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Configure isolated temp paths
+        run: |
+          echo "ORCH_HOME=${RUNNER_TEMP}/orch-home" >> "$GITHUB_ENV"
+          echo "ORCH_CONFIG_DIR=${RUNNER_TEMP}/orch-config" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tomllib
+
+          import orch
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.removeprefix("v")
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproject["project"]
+          pkg_version = project.get("version") or orch.__version__
+          if pkg_version != expected:
+              sys.exit(f"Tag {tag!r} does not match package version {pkg_version!r}")
+          if orch.__version__ != expected:
+              sys.exit(f"Tag {tag!r} does not match orch.__version__ {orch.__version__!r}")
+          print(f"Verified tag {tag} matches package version {pkg_version}")
+          PY
+
+      - name: Gate (compileall + unittest + OSS leak guard)
+        run: sh tools/gate.sh
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          python -m zipfile -l dist/*.whl > "$RUNNER_TEMP/wheel-contents.txt"
+          grep -E 'dist-info/(licenses/)?LICENSE' "$RUNNER_TEMP/wheel-contents.txt"
+          grep -E 'dist-info/(licenses/)?NOTICE' "$RUNNER_TEMP/wheel-contents.txt"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            dist/*.whl \
+            dist/*.tar.gz \
+            dist/SHA256SUMS.txt
+
+  publish-pypi:
+    name: Publish to PyPI (opt-in Trusted Publishing)
+    needs: build-and-release
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true && vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/foliage-orch
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download and verify release distributions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p release-assets dist
+          gh release download "${GITHUB_REF_NAME}" \
+            --pattern '*.whl' \
+            --pattern '*.tar.gz' \
+            --pattern 'SHA256SUMS.txt' \
+            --dir release-assets
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          cp release-assets/*.whl release-assets/*.tar.gz dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/

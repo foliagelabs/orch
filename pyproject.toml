@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "foliage-orch"
+dynamic = ["version"]
+description = "Zero-dependency local orchestrator for Claude Code, Codex, and Antigravity agents and native multi-agent swarms"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Foliage Labs" }]
+keywords = [
+  "agents",
+  "multi-agent",
+  "swarm",
+  "orchestrator",
+  "claude-code",
+  "codex",
+  "antigravity",
+  "mcp",
+  "llm",
+  "cli",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development",
+  "Topic :: Software Development :: Build Tools",
+  "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/foliagelabs/orch"
+Documentation = "https://github.com/foliagelabs/orch#readme"
+Repository = "https://github.com/foliagelabs/orch"
+Issues = "https://github.com/foliagelabs/orch/issues"
+Changelog = "https://github.com/foliagelabs/orch/blob/main/CHANGELOG.md"
+
+[project.scripts]
+orch = "orch.cli:main"
+
+[tool.setuptools]
+packages = ["orch"]
+
+[tool.setuptools.dynamic]
+version = { attr = "orch.__version__" }

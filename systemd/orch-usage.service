@@ -1,0 +1,19 @@
+[Unit]
+Description=orch unified local usage sync (Claude Code, Codex, Antigravity)
+Documentation=https://github.com/foliagelabs/orch#usage-tracking-and-privacy-contract
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Requires `orch` on PATH (pip install / pipx / uv tool install) and a configured webhook:
+#   ~/.config/orch/config.json  ->  "status_url": "https://status.example.com"
+#   ~/.config/orch/status.env   ->  ORCH_STATUS_TOKEN=...   (chmod 600)
+# Check first with: orch sync-usage --dry-run
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env orch sync-usage
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=90
+NoNewPrivileges=true

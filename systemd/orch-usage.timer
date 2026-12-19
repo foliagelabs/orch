@@ -1,0 +1,13 @@
+[Unit]
+Description=Run orch usage sync every 10 minutes
+Documentation=https://github.com/foliagelabs/orch#usage-tracking-and-privacy-contract
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*:0/10
+RandomizedDelaySec=30
+Persistent=true
+Unit=orch-usage.service
+
+[Install]
+WantedBy=timers.target

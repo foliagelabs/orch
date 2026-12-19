@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Configure isolated temp paths
+        run: |
+          echo "ORCH_HOME=${RUNNER_TEMP}/orch-home" >> "$GITHUB_ENV"
+          echo "ORCH_CONFIG_DIR=${RUNNER_TEMP}/orch-config" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Gate (compileall + unittest + OSS leak guard, zero tokens)
+        run: sh tools/gate.sh
+
+      - name: Install smoke test (no dependencies, no build isolation)
+        run: |
+          python -m pip install --upgrade pip "setuptools>=77"
+          python -m pip install --no-deps --no-build-isolation -e .
+          orch --version
+          orch --help > /dev/null
+          python -m orch --version
+
+      - name: Wheel ships Apache-2.0 LICENSE and NOTICE
+        run: |
+          python -m pip wheel --no-deps --no-build-isolation -w "$RUNNER_TEMP/dist" .
+          python -m zipfile -l "$RUNNER_TEMP"/dist/*.whl > "$RUNNER_TEMP/wheel-contents.txt"
+          grep -E 'dist-info/(licenses/)?LICENSE' "$RUNNER_TEMP/wheel-contents.txt"
+          grep -E 'dist-info/(licenses/)?NOTICE' "$RUNNER_TEMP/wheel-contents.txt"
+
+      - name: CLI smoke test (offline mock swarm)
+        run: |
+          orch init --print > /dev/null
+          orch doctor
+          orch dispatch --repo . --provider mock --simulate claude --mode swarm \
+            --title "CI mock swarm" --prompt "Map the repo" --mock-duration 0.4 --wait
+          orch status
+          orch prune --dry-run --all-finished
+          orch sync-usage --dry-run --no-limits > /dev/null
+          # No webhook configured: publishing commands must explain and exit 2.
+          orch push-dashboard && exit 1 || test $? -eq 2
+          orch sync-usage --no-limits && exit 1 || test $? -eq 2

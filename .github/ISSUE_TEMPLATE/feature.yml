@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a new feature, provider improvement, or UX change
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `orch` is intentionally a small, zero-dependency Python 3.11+ standard-library package.
+        Sharing the concrete workflow problem helps us find the simplest fit.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow is missing, awkward, or unsafe today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI flag, MCP tool behavior, config option, or UX you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or other approaches you considered.

@@ -1,0 +1,176 @@
+"""Isolated local git clones (safe for nested swarms) and local build semaphore."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Iterator
+
+from .config import workspace_root as configured_workspace_root
+
+# POSIX sh (no bashisms) so the guard also works where bash is absent.
+PROTECTED_PRE_PUSH_HOOK = """#!/bin/sh
+# Installed by orch: agents work on orch/<run-id> branches and must never push main/master.
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      echo "orch guard: pushing directly to $remote_ref is blocked" >&2
+      exit 1
+      ;;
+  esac
+done
+exit 0
+"""
+
+
+def resolve_repo_path(repo: str, workspace_root: Path | None = None) -> tuple[str, Path]:
+    """Resolve a repo name (e.g. ``app``) or a path to ``(repo_name, path)``.
+
+    Names are resolved under ``workspace_root``: ORCH_WORKSPACE_ROOT > config.json
+    ``workspace_root`` > the current directory.
+    """
+    candidate = Path(repo).expanduser()
+    if candidate.is_dir() and (candidate / ".git").exists():
+        resolved = candidate.resolve()
+        return resolved.name, resolved
+    root = (workspace_root or configured_workspace_root()).resolve()
+    named = (root / repo).resolve()
+    if not named.is_relative_to(root):
+        raise ValueError(f"Repo escapes workspace root: {repo}")
+    if not named.is_dir() or not (named / ".git").exists():
+        raise ValueError(
+            f"Git repository not found: {named} (set ORCH_WORKSPACE_ROOT or workspace_root in config.json, "
+            "or pass a path)"
+        )
+    return named.name, named
+
+
+def default_branch(repo_path: Path) -> str:
+    """Detect origin/main if present, otherwise current HEAD branch/commit."""
+    for ref in ("origin/main", "main", "origin/master", "master", "HEAD"):
+        p = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "--verify", "--quiet", ref],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if p.returncode == 0:
+            return ref
+    return "HEAD"
+
+
+def prepare_workspace(
+    *,
+    store_root: Path,
+    repo_path: Path,
+    run_id: str,
+    branch: str | None = None,
+    base_ref: str | None = None,
+) -> tuple[Path, str]:
+    """Create a fast hardlinked local clone on an isolated orch/<run_id> branch.
+
+    Using a self-contained local clone rather than a linked worktree allows nested
+    swarms (Claude worktrees, Agy share/branch workspaces, Codex subagents) to manage
+    internal branches without contending on the parent repo's .git directory.
+    """
+    workspaces_dir = store_root / "workspaces"
+    workspaces_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dest = (workspaces_dir / run_id).resolve()
+    if dest.exists():
+        raise ValueError(f"Workspace already exists: {dest}")
+
+    target_branch = branch or f"orch/{run_id}"
+    if target_branch in ("main", "master"):
+        raise ValueError("Refusing to run an agent directly on main/master")
+
+    same_fs = os.stat(repo_path).st_dev == os.stat(workspaces_dir).st_dev
+    clone_flags = ["--local", "--no-checkout"] if same_fs else ["--no-hardlinks", "--no-checkout"]
+    clone = subprocess.run(
+        ["git", "clone", *clone_flags, str(repo_path), str(dest)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if clone.returncode != 0:
+        raise RuntimeError(f"git clone --local failed: {clone.stderr.strip()}")
+
+    base = base_ref or default_branch(repo_path)
+    # Resolve the base commit SHA from the source repo so origin/main is honored even if local main lags.
+    sha_proc = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", base],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    base_sha = sha_proc.stdout.strip()
+
+    checkout = subprocess.run(
+        ["git", "-C", str(dest), "checkout", "-b", target_branch, base_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if checkout.returncode != 0:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise RuntimeError(f"git checkout -b {target_branch} failed: {checkout.stderr.strip()}")
+
+    hook_path = dest / ".git" / "hooks" / "pre-push"
+    hook_path.write_text(PROTECTED_PRE_PUSH_HOOK)
+    hook_path.chmod(0o700)
+    return dest, target_branch
+
+
+def inspect_workspace(workspace_path: Path) -> dict[str, object]:
+    """Return branch, short status, diffstat, and recent commits for a task workspace."""
+    if not workspace_path.is_dir():
+        return {"exists": False}
+
+    def git(*args: str) -> str:
+        p = subprocess.run(
+            ["git", "-C", str(workspace_path), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return p.stdout.strip()
+
+    return {
+        "exists": True,
+        "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+        "head": git("rev-parse", "--short", "HEAD"),
+        "status": git("status", "--short"),
+        "diffStat": git("diff", "--stat"),
+        "recentCommits": git("log", "-n", "5", "--oneline"),
+    }
+
+
+@contextmanager
+def build_gate_lock(store_root: Path, slots: int = 1) -> Iterator[int]:
+    """Serialize heavy tools/gate.sh or cargo verification runs via local flock."""
+    locks_dir = store_root / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    slot_count = max(1, slots)
+    # Try non-blocking across slots first, then block on slot 0.
+    for idx in range(slot_count):
+        f = (locks_dir / f"gate-{idx}.lock").open("a")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield idx
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                f.close()
+            return
+        except BlockingIOError:
+            f.close()
+    f = (locks_dir / "gate-0.lock").open("a")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    try:
+        yield 0
+    finally:
+        fcntl.flock(f, fcntl.LOCK_UN)
+        f.close()

@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Run the orch CLI straight from a source checkout (no install needed)."""
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+os.environ["PYTHONPATH"] = f"{ROOT}:{os.environ['PYTHONPATH']}" if os.environ.get("PYTHONPATH") else str(ROOT)
+
+from orch.cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())
