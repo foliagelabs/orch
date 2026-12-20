@@ -42,4 +42,5 @@ for Claude Code, Codex, and Antigravity. Architecture and user docs live in [REA
 | `orch/doctor.py`, `orch/prune.py` | `orch doctor` and `orch prune` |
 | `orch/mock_worker.py` | deterministic offline worker used by `--provider mock` |
 | `tests/` | offline test suite, including the open-source hygiene guard |
+| `skills/orch/SKILL.md` | portable Agent Skill for using `orch` MCP/CLI (linked at `.claude/skills/orch` and `.agents/skills/orch`) |
 | `systemd/` | user units for scheduled `orch sync-usage` |
