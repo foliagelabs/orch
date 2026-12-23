@@ -410,12 +410,15 @@ orch report-machine                # keep the reading and POST it to the configu
 
 - **Left out, never 0.** A value that cannot be read is missing from the document. Every external tool and
   every look at a drive has a time limit, so a missing tool or a drive that does not answer cannot hang a
-  reading. One reading takes about half a second on Linux and a little over one second on macOS.
+  reading; a look at a drive that cannot even be stopped is not repeated while it lives. A graphics card that
+  is powered down is listed without its sensors, so a reading never wakes it. One reading takes about half a
+  second on Linux and a little over one second on macOS.
 - **Units.** Names ending in `Mb` are MiB (as in `free -m`), names ending in `Gb` are GiB (as in `df -h`).
   Used memory is total minus available on Linux; on macOS it is app, wired, and compressed memory.
 - **Written today** counts what was written to the partition (or whole disk) since the first
-  `orch report-machine` after local midnight, so it needs the scheduled command below. It carries on across
-  a reboot. Writes between the last reading before a shutdown and the shutdown itself are not seen.
+  `orch report-machine` after local midnight, so it needs the scheduled command below. Until that
+  report is stored the value is missing. It carries on across a reboot and a clock that was wrong for a while.
+  Writes between the last reading before a shutdown and the shutdown itself are not seen.
 - **Privacy.** The document holds the machine name, graphics card models, and the drive names and roles you
   choose. Paths, device names, and serial numbers are never sent.
 

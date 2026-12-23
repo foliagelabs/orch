@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -44,6 +45,7 @@ class MachineTestCase(HermeticTestCase):
     def setUp(self) -> None:
         super().setUp()
         os.environ["ORCH_MACHINE"] = "dev-workstation"
+        os.environ.pop("XDG_RUNTIME_DIR", None)
         self.src = Sources("linux", self.base / "proc", self.base / "sys", self.base / "share")
         for patch in (
             mock.patch.object(machine, "SOURCES", self.src),
@@ -179,7 +181,7 @@ class TestLinuxReading(MachineTestCase):
     def test_a_tool_or_drive_that_hangs_costs_only_the_time_limit(self) -> None:
         self.write_proc()
         self.one_drive(role="data")
-        hung_tool = lambda *_: machine._Child([sys.executable, "-c", HANG])  # noqa: E731
+        hung_tool = lambda *_: machine._Child([sys.executable, "-c", HANG], "tool")  # noqa: E731
         with (
             mock.patch.object(machine, "_DRIVE_PROBE", HANG),
             mock.patch.object(machine, "_tool", side_effect=hung_tool),
@@ -192,8 +194,81 @@ class TestLinuxReading(MachineTestCase):
         self.assertNotIn("gpus", reading.doc)
         self.assertEqual(reading.unanswered, ["data"])
 
+    def test_a_sleeping_nvidia_card_is_not_queried(self) -> None:
+        def card(address: str, status: str, **files: str) -> None:
+            files = {"vendor": "0x10de", "class": "0x030000", "device": "0xabcd", "power/runtime_status": status, **files}
+            for name, text in files.items():
+                put(self.src.sys / "bus" / "pci" / "devices" / address / name, text + "\n")
+
+        def ask() -> tuple[list, list[dict]]:
+            answer = mock.Mock(output=lambda _d: "Example 200, 24576, 1000, 60, 5\n")
+            with (
+                mock.patch("orch.machine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch.object(machine, "_tool", return_value=answer) as tool,
+                mock.patch.object(machine, "drive_specs", return_value=([], True)),
+            ):
+                doc = take_reading(now=NOON).doc
+            return [call.args for call in tool.call_args_list], doc.get("gpus", [])
+
+        put(self.src.share / "misc" / "pci.ids", "10de  Example\n\tabcd  Chip [Example 200]\n")
+        card("0000:01:00.0", "suspended")
+        card("0000:01:00.1", "active", **{"class": "0x040300"})  # the card's sound device does not count
+        self.assertEqual(ask(), ([], [{"name": "Chip [Example 200]"}]))
+        card("0000:02:00.0", "active")
+        [args], gpus = ask()
+        self.assertEqual(args[-2:], ("-i", "0000:02:00.0"))  # only the card that is awake
+        self.assertEqual([g.get("temperatureC") for g in gpus], [60.0, None])
+        card("0000:01:00.0", "active")
+        [args], gpus = ask()
+        self.assertNotIn("-i", args)
+        self.assertEqual(len(gpus), 1)
+
+    def test_a_probe_that_cannot_be_killed_is_not_started_again_while_it_lives(self) -> None:
+        self.write_proc()
+        self.one_drive()
+        started: list[subprocess.Popen] = []
+        real_popen, real_kill = subprocess.Popen, subprocess.Popen.kill
+
+        def popen(*args: object, **kwargs: object) -> subprocess.Popen:
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+
+        def end_all() -> None:
+            for proc in started:
+                real_kill(proc)
+                proc.wait(5)
+
+        self.addCleanup(end_all)
+        for runtime in (None, self.base / "runtime"):
+            with self.subTest(runtime=bool(runtime)):
+                if runtime:
+                    runtime.mkdir()
+                    os.environ["XDG_RUNTIME_DIR"] = str(runtime)
+                before = len(started)
+                with (
+                    mock.patch("orch.machine.subprocess.Popen", side_effect=popen),
+                    mock.patch.object(real_popen, "kill", lambda _self: None),
+                    mock.patch.object(machine, "_DRIVE_PROBE", HANG),
+                    mock.patch.object(machine, "CHILD_LIMIT_SEC", 0.2),
+                ):
+                    for minute in range(3):
+                        doc, _ = build_report(now=NOON + 60 * minute)
+                        self.assertEqual(doc["drives"], [{"name": "data"}])
+                self.assertEqual(len(started) - before, 1)
+                end_all()
+                self.assertIn("freePct", take_reading(now=NOON).doc["drives"][0])  # gone, so asked again
+
+    def test_a_later_process_with_the_same_number_does_not_block_a_probe(self) -> None:
+        record = machine._stuck_record("tool")
+        put(record, f"{os.getpid()} another-boot 1")
+        self.assertFalse(machine._still_stuck("tool"))
+        self.assertFalse(record.exists())
+        machine._remember_stuck("tool", os.getpid())
+        self.assertTrue(machine._still_stuck("tool"))
+        self.assertFalse(machine._still_stuck("other tool"))
+
     def test_missing_program_is_no_error(self) -> None:
-        self.assertIsNone(machine._Child([str(self.base / "no-such-tool")]).output(time.monotonic() + 1))
+        self.assertIsNone(machine._Child([str(self.base / "no-such-tool")], "tool").output(time.monotonic() + 1))
 
     def test_unsupported_platform_is_reported_plainly(self) -> None:
         with mock.patch.object(machine, "SOURCES", Sources("sunos5")):
@@ -234,7 +309,7 @@ class TestMacReading(MachineTestCase):
 class TestDrives(MachineTestCase):
     def test_default_is_home_and_root_only_when_it_is_another_filesystem(self) -> None:
         def probe(root_minor: int):
-            def child(argv: list[str]) -> mock.Mock:
+            def child(argv: list[str], _kind: str) -> mock.Mock:
                 minor = root_minor if argv[-1] == "/" else 1
                 return mock.Mock(output=lambda _d: json.dumps([argv[-1], 8, minor, 4096, 1000, 500, 450]))
 
@@ -361,6 +436,49 @@ class TestWrittenToday(MachineTestCase):
         self.write_proc(sectors=4 * GIB_SECTORS)
         self.assertEqual(self.written(NOON + 120), 3.0)
 
+    def test_the_day_survives_a_clock_that_jumps_and_comes_back(self) -> None:
+        day, hour = 86400, 3600
+        jumps = {
+            "a year ahead": [365 * day],
+            "one day ahead": [day],
+            "one day back": [-day],
+            "a dead clock battery": [60 - NOON, 120 - NOON],
+            "some hours back on the same day": [-6 * hour, -6 * hour + 60],
+        }
+        for label, wrong in jumps.items():
+            with self.subTest(label):
+                state_path().unlink(missing_ok=True)
+                self.write_proc(sectors=1 * GIB_SECTORS)
+                self.written(NOON)
+                self.write_proc(sectors=3 * GIB_SECTORS)
+                self.assertEqual(self.written(NOON + 60), 2.0)
+                for jump in wrong:
+                    self.written(NOON + jump)
+                self.write_proc(sectors=4 * GIB_SECTORS)
+                self.assertEqual(self.written(NOON + 180), 3.0)
+
+    def test_a_start_made_by_a_clock_that_ran_ahead_is_replaced_when_the_day_comes(self) -> None:
+        self.write_proc(sectors=1 * GIB_SECTORS)
+        self.written(NOON)
+        self.written(NOON + 86400)  # one day ahead for a moment
+        self.write_proc(sectors=6 * GIB_SECTORS)
+        self.assertEqual(self.written(NOON + 60), 5.0)
+        self.assertEqual(self.written(NOON + 86400 - 3600), 0.0)
+        self.write_proc(sectors=7 * GIB_SECTORS)
+        self.assertEqual(self.written(NOON + 86400 + 3600), 1.0)
+
+    def test_starts_of_other_days_are_bounded(self) -> None:
+        self.write_proc()
+        for i in range(30):
+            self.written(NOON + 86400 * i)
+        [entry] = json.loads(state_path().read_text())["written"].values()
+        self.assertEqual(len(entry["starts"]), machine.KEPT_DAY_STARTS)
+
+    def test_a_dry_run_without_a_stored_start_leaves_the_figure_out(self) -> None:
+        self.write_proc()
+        doc, _ = build_report(now=NOON, keep=False)
+        self.assertNotIn("writtenTodayGb", doc["drives"][0])
+
     def test_printing_uses_the_count_but_never_moves_it(self) -> None:
         self.write_proc(sectors=1 * GIB_SECTORS)
         self.assertNotIn("writtenTodayGb", current_reading(now=NOON)["drives"][0])  # nothing to count from yet
@@ -388,6 +506,33 @@ class TestState(MachineTestCase):
         self.assertLess(state_path().stat().st_size, 8192)
         self.assertEqual(sorted(p.name for p in self.orch_home.iterdir()), ["locks", "machine.json"])
 
+    def test_rows_from_the_future_do_not_push_out_new_ones(self) -> None:
+        self.write_proc()
+        for i in range(RECENT_LIMIT):
+            build_report(now=NOON + 365 * 86400 + 60 * i)
+        for i in range(3):
+            doc, _ = build_report(now=NOON + 60 * i)
+        self.assertEqual(len(doc["recent"]), 3)
+        self.assertEqual(doc["recent"][-1]["at"], doc["at"])
+
+    def test_first_command_on_a_fresh_install_keeps_the_store_private(self) -> None:
+        self.write_proc()
+        modes = {}
+        steps = {
+            "report": lambda: build_report(now=NOON),
+            "save": lambda: machine._save_state({}),
+            "stuck probe": lambda: machine._remember_stuck("tool", os.getpid()),
+        }
+        old = os.umask(0o022)
+        try:
+            for label, step in steps.items():
+                os.environ["ORCH_HOME"] = str(self.base / label)
+                step()
+                modes[label] = {p.stat().st_mode & 0o777 for p in (self.base / label, *(self.base / label).glob("locks"))}
+        finally:
+            os.umask(old)
+        self.assertEqual(modes, dict.fromkeys(steps, {0o700}))
+
     def test_damaged_state_is_dropped(self) -> None:
         self.write_proc()
         damaged = (
@@ -395,6 +540,8 @@ class TestState(MachineTestCase):
             "[]",
             json.dumps({"recent": 5, "written": []}),
             json.dumps({"recent": [1, {"at": 2}], "written": {"home": {"day": "x", "last": "1", "sectors": -1}}}),
+            json.dumps({"recent": [{"at": "zzz"}], "written": {"home": {"last": 1, "total": 10**400, "starts": {}}}}),
+            "[" * 200_000,
             " " * (machine.MAX_STATE_BYTES + 1),
         )
         for text in damaged:
@@ -406,6 +553,7 @@ class TestState(MachineTestCase):
 
     def test_a_busy_or_unwritable_state_is_a_warning_and_the_document_is_still_built(self) -> None:
         self.write_proc()
+        self.one_drive()
         lock = self.orch_home / "locks" / "machine.lock"
         put(lock, "")
         with lock.open("a") as fh, mock.patch.object(machine, "LOCK_WAIT_SEC", 0.1):
@@ -414,12 +562,23 @@ class TestState(MachineTestCase):
         self.assertIn("another reading", warning or "")
         self.assertEqual(len(doc["recent"]), 1)
         self.assertFalse(state_path().exists())
+        self.assertNotIn("writtenTodayGb", doc["drives"][0])  # no stored start: unknown, not 0
 
-        with mock.patch("orch.machine.os.replace", side_effect=OSError(28, "No space left on device")):
-            doc, warning = build_report(now=NOON)
+        full_disk = mock.patch("orch.machine.os.replace", side_effect=OSError(28, "No space left on device"))
+        with full_disk:
+            for sectors in (1000, 2000 + GIB_SECTORS):
+                self.write_proc(sectors=sectors)
+                doc, warning = build_report(now=NOON)
+                self.assertNotIn("writtenTodayGb", doc["drives"][0])
         self.assertIn("No space left", warning or "")
         self.assertIn("memory", doc)
         self.assertEqual([p.name for p in self.orch_home.iterdir()], ["locks"])  # no temporary file left behind
+
+        self.write_proc(sectors=1 * GIB_SECTORS)
+        self.assertEqual(build_report(now=NOON)[0]["drives"][0]["writtenTodayGb"], 0.0)
+        self.write_proc(sectors=3 * GIB_SECTORS)
+        with full_disk:  # with a stored start the figure stays right
+            self.assertEqual(build_report(now=NOON + 60)[0]["drives"][0]["writtenTodayGb"], 2.0)
 
 
 class _Receiver(BaseHTTPRequestHandler):

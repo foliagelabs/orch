@@ -17,11 +17,12 @@ Units: ``*Mb`` is MiB (as ``free -m``) and ``*Gb`` is GiB (as ``df -h``).
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -46,11 +47,14 @@ CHILD_LIMIT_SEC = 1.5
 SEND_TIMEOUT_SEC = 2.0
 LOCK_WAIT_SEC = 1.0
 MAX_STATE_BYTES = 256 * 1024
+KEPT_DAY_STARTS = 8
 MIB = 1024**2
 GIB = 1024**3
 SECTOR_BYTES = 512  # /proc/diskstats always counts 512-byte sectors, whatever the device uses
 
 _AMD_VENDOR = "0x1002"
+_NVIDIA_VENDOR = "0x10de"
+_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _RECENT_FIELDS = ("gpuTemperatureC", "vramUsedMb", "cpuPct", "memoryUsedMb")
 _DRIVE_FIELDS = ("name", "role", "freePct", "freeGb", "writtenTodayGb", "writeCapGb")
 _NVIDIA_QUERY = "--query-gpu=name,memory.total,memory.used,temperature.gpu,utilization.gpu"
@@ -101,7 +105,7 @@ def _number(raw: Any) -> float | None:
     """A finite number, or None for anything else ("[N/A]", "", None)."""
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) else None
 
@@ -131,11 +135,75 @@ def _used_of_total(used: float | None, total: float | None) -> tuple[int | None,
     return (min(part, whole) if part is not None and whole is not None else part), whole
 
 
-class _Child:
-    """A child process that is given up on, not waited for, once its time is over."""
+def _process_identity(pid: int) -> str | None:
+    """Something that tells ``pid`` from a later process with the same number; None once it is gone."""
+    if sys.platform.startswith("linux"):
+        # The name in parentheses may hold spaces; the state and the start time come after it.
+        fields = (_text(Path(f"/proc/{pid}/stat")) or "").rpartition(")")[2].split()
+        if len(fields) < 20 or fields[0] in ("Z", "X"):
+            return None
+        return f"{_text(Path('/proc/sys/kernel/random/boot_id'))} {fields[19]}"
+    try:
+        done = subprocess.run(
+            ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    state, _, started = done.stdout.strip().partition(" ")
+    return started.strip() or None if not state.startswith("Z") else None
 
-    def __init__(self, argv: list[str]) -> None:
+
+def _stuck_record(kind: str) -> Path:
+    """Where a probe that could not be killed is remembered.
+
+    The per-user runtime folder is preferred: it is in memory, so it still works when the
+    disk that got the probe stuck is full or read-only.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    folder = Path(runtime) / "orch" if os.path.isabs(runtime) and os.path.isdir(runtime) else data_dir() / "locks"
+    return folder / f"stuck-{hashlib.sha256(kind.encode('utf-8', 'surrogateescape')).hexdigest()[:16]}"
+
+
+def _still_stuck(kind: str) -> bool:
+    """True while an earlier probe of this kind lives on; forgets it once it is gone."""
+    record = _stuck_record(kind)
+    pid, _, identity = (_text(record) or "").partition(" ")
+    if pid.isdecimal() and len(pid) < 12 and identity and _process_identity(int(pid)) == identity:
+        return True
+    with suppress(OSError):
+        record.unlink()
+    return False
+
+
+def _remember_stuck(kind: str, pid: int) -> None:
+    identity = _process_identity(pid)
+    if identity is None:
+        return
+    record = _stuck_record(kind)
+    with suppress(OSError):
+        if record.parent.parent == data_dir():
+            _private_home()
+        record.parent.mkdir(exist_ok=True, mode=0o700)
+        record.write_text(f"{pid} {identity}", encoding="utf-8")
+
+
+class _Child:
+    """A child process that is given up on, not waited for, once its time is over.
+
+    One that even a kill does not end is remembered by its ``kind``, and no other of that
+    kind is started while it lives: otherwise a dead drive would collect one every minute.
+    """
+
+    def __init__(self, argv: list[str], kind: str) -> None:
+        self._kind = kind
         self._proc: subprocess.Popen[str] | None = None
+        if _still_stuck(kind):
+            return
         try:
             self._proc = subprocess.Popen(
                 argv,
@@ -162,13 +230,14 @@ class _Child:
             except subprocess.TimeoutExpired:  # stuck in the kernel: even kill has to wait
                 if self._proc.stdout:
                     self._proc.stdout.close()
+                _remember_stuck(self._kind, self._proc.pid)
             return None
         return out if self._proc.returncode == 0 else None
 
 
 def _tool(name: str, *args: str) -> _Child | None:
     found = shutil.which(name)
-    return _Child([found, *args]) if found else None
+    return _Child([found, *args], name) if found else None
 
 
 # --- Linux ---------------------------------------------------------------------------
@@ -207,6 +276,23 @@ def _linux_memory(src: Sources) -> dict[str, int]:
     return _known(usedMb=used, totalMb=whole)
 
 
+def _asleep(device: Path) -> bool:
+    """Whether the card is powered down. Asking it for anything more could wake it up."""
+    return _text(device / "power" / "runtime_status") in ("suspended", "suspending")
+
+
+def _pci_name(vendor: str, chip: str, src: Sources) -> str | None:
+    """The name in the system's PCI id list."""
+    for folder in ("hwdata", "misc"):
+        in_vendor = False
+        for line in (_text(src.share / folder / "pci.ids") or "").splitlines():
+            if line[:1] not in ("\t", "#", ""):
+                in_vendor = line.startswith(vendor.removeprefix("0x"))
+            elif in_vendor and chip and line.startswith(f"\t{chip} "):
+                return line.split(None, 1)[1].strip()[:80]
+    return None
+
+
 def _amd_name(device: Path, src: Sources) -> str:
     """Marketing name from the card itself, else libdrm's or the PCI id list, else a plain name."""
     own = _text(device / "product_name")
@@ -219,14 +305,7 @@ def _amd_name(device: Path, src: Sources) -> str:
             parts = [p.strip() for p in line.split(",", 2)]
             if len(parts) == 3 and parts[0].lower() == chip and parts[1].lower().zfill(2) == revision.zfill(2):
                 return parts[2][:80]
-        for folder in ("hwdata", "misc"):
-            in_vendor = False
-            for line in (_text(src.share / folder / "pci.ids") or "").splitlines():
-                if line[:1] not in ("\t", "#", ""):
-                    in_vendor = line.startswith(_AMD_VENDOR.removeprefix("0x"))
-                elif in_vendor and line.startswith(f"\t{chip} "):
-                    return line.split(None, 1)[1].strip()[:80]
-    return "AMD GPU"
+    return _pci_name(_AMD_VENDOR, chip, src) or "AMD GPU"
 
 
 def _amd_temperature(device: Path) -> float | None:
@@ -245,8 +324,7 @@ def _amd_gpus(src: Sources) -> list[dict[str, Any]]:
         device = card / "device"
         if _text(device / "vendor") != _AMD_VENDOR:
             continue
-        # Asking a powered-down card for its sensors can wake it up, so only its size is read.
-        asleep = _text(device / "power" / "runtime_status") == "suspended"
+        asleep = _asleep(device)  # then only its size is read
         used, total = _used_of_total(
             None if asleep else _count(device / "mem_info_vram_used"), _count(device / "mem_info_vram_total")
         )
@@ -260,6 +338,28 @@ def _amd_gpus(src: Sources) -> list[dict[str, Any]]:
             )
         )
     return gpus
+
+
+def _ask_nvidia(src: Sources) -> tuple[_Child | None, list[dict[str, Any]]]:
+    """(query for the cards that are awake, name-only entries for the cards that sleep).
+
+    Naming cards by PCI address matters: with an index nvidia-smi may open every card.
+    """
+    if not shutil.which("nvidia-smi"):
+        return None, []
+    awake, sleeping = [], []
+    for device in sorted((src.sys / "bus" / "pci" / "devices").glob("*")):
+        if _text(device / "vendor") != _NVIDIA_VENDOR or not (_text(device / "class") or "").startswith("0x03"):
+            continue  # 0x03 is the display class; the card's sound device is listed separately
+        if _asleep(device):
+            chip = (_text(device / "device") or "").removeprefix("0x").lower()
+            sleeping.append({"name": _pci_name(_NVIDIA_VENDOR, chip, src) or "NVIDIA GPU"})
+        else:
+            awake.append(device.name)
+    if sleeping and not awake:
+        return None, sleeping
+    only = ["-i", ",".join(awake)] if sleeping else []
+    return _tool("nvidia-smi", _NVIDIA_QUERY, "--format=csv,noheader,nounits", *only), sleeping
 
 
 def _nvidia_gpus(text: str | None) -> list[dict[str, Any]]:
@@ -442,9 +542,15 @@ def take_reading(src: Sources | None = None, *, now: float | None = None) -> Rea
     machine = default_machine()
 
     deadline = time.monotonic() + CHILD_LIMIT_SEC
-    probes = {s.name: _Child([sys.executable, "-I", "-S", "-c", _DRIVE_PROBE, s.path]) for s in specs if s.free}
+    probes = {
+        s.name: _Child([sys.executable, "-I", "-S", "-c", _DRIVE_PROBE, s.path], f"drive {s.path}")
+        for s in specs
+        if s.free
+    }
+    sleeping: list[dict[str, Any]] = []
     if os_name == "linux":
-        tools = {"nvidia": _tool("nvidia-smi", _NVIDIA_QUERY, "--format=csv,noheader,nounits")}
+        nvidia, sleeping = _ask_nvidia(src)
+        tools = {"nvidia": nvidia}
     else:
         tools = {
             "sysctl": _tool("sysctl", *_DARWIN_SYSCTLS),
@@ -457,7 +563,7 @@ def take_reading(src: Sources | None = None, *, now: float | None = None) -> Rea
     doc: dict[str, Any] = {
         "id": sanitize_doc_id(machine),
         "machine": machine,
-        "at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "at": datetime.fromtimestamp(now, timezone.utc).strftime(_AT_FORMAT),
         "os": os_name,
     }
     gpus: list[dict[str, Any]] = []
@@ -465,7 +571,7 @@ def take_reading(src: Sources | None = None, *, now: float | None = None) -> Rea
         uptime = _number(((_text(src.proc / "uptime") or "").split() or [None])[0])
         load = _number(((_text(src.proc / "loadavg") or "").split() or [None])[0])
         memory = _linux_memory(src)
-        gpus = _amd_gpus(src) + _nvidia_gpus(answers["nvidia"])
+        gpus = _amd_gpus(src) + _nvidia_gpus(answers["nvidia"]) + sleeping
         # Sampled last, once the child processes are gone, so a reading does not measure itself.
         before = _cpu_ticks(src)
         time.sleep(CPU_SAMPLE_SEC)
@@ -498,11 +604,22 @@ def state_path() -> Path:
     return data_dir() / "machine.json"
 
 
+def _private_home() -> Path:
+    """ORCH_HOME, created for the owner only.
+
+    ``mkdir(parents=True, mode=...)`` gives the mode to the last folder alone, so ORCH_HOME
+    has to be made on its own before anything inside it.
+    """
+    root = data_dir()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root
+
+
 @contextmanager
 def _state_lock() -> Iterator[None]:
     """Exclusive lock with a time limit (raises TimeoutError, an OSError)."""
-    folder = data_dir() / "locks"
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    folder = _private_home() / "locks"
+    folder.mkdir(exist_ok=True, mode=0o700)
     with (folder / "machine.lock").open("a") as fh:
         give_up = time.monotonic() + LOCK_WAIT_SEC
         while True:
@@ -517,7 +634,29 @@ def _state_lock() -> Iterator[None]:
 
 
 def _is_count(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**64
+
+
+def _is_time(value: Any) -> bool:
+    try:
+        return datetime.strptime(value, _AT_FORMAT).strftime(_AT_FORMAT) == value
+    except (TypeError, ValueError):
+        return False
+
+
+def _clean_counter(item: Any) -> dict[str, Any] | None:
+    """One drive's counter as :func:`_advance` wrote it, or None when it is damaged."""
+    if not isinstance(item, dict) or not (_is_count(item.get("last")) and _is_count(item.get("total"))):
+        return None
+    starts = item.get("starts")
+    if not isinstance(starts, dict) or not all(
+        isinstance(s, dict) and _is_count(s.get("at")) and _is_count(s.get("total")) and s["total"] <= item["total"]
+        for s in starts.values()
+    ):
+        return None
+    clean = {key: item[key] if isinstance(item.get(key), str) else None for key in ("path", "device", "boot")}
+    kept = {day: {"at": s["at"], "total": s["total"], "left": s.get("left") is True} for day, s in starts.items()}
+    return {**clean, "last": item["last"], "total": item["total"], "starts": kept}
 
 
 def load_state() -> dict[str, Any]:
@@ -527,25 +666,24 @@ def load_state() -> dict[str, Any]:
     try:
         if path.stat().st_size <= MAX_STATE_BYTES:
             raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: nested too deeply to parse
         pass
     raw = raw if isinstance(raw, dict) else {}
     recent = []
     for item in raw["recent"] if isinstance(raw.get("recent"), list) else ():
-        if isinstance(item, dict) and isinstance(item.get("at"), str):
-            values = {k: item[k] for k in _RECENT_FIELDS if type(item.get(k)) in (int, float)}
+        if isinstance(item, dict) and _is_time(item.get("at")):
+            values = {
+                k: item[k] for k in _RECENT_FIELDS if type(item.get(k)) in (int, float) and _number(item[k]) is not None
+            }
             recent.append({"at": item["at"], **values})
-    written = {}
-    for name, item in raw["written"].items() if isinstance(raw.get("written"), dict) else ():
-        if isinstance(item, dict) and _is_count(item.get("last")) and _is_count(item.get("sectors")):
-            written[name] = item
-    return {"recent": recent[-RECENT_LIMIT:], "written": written}
+    counters = raw["written"] if isinstance(raw.get("written"), dict) else {}
+    written = {name: clean for name, item in counters.items() if (clean := _clean_counter(item))}
+    return {"recent": recent, "written": written}
 
 
 def _save_state(state: dict[str, Any]) -> None:
     path = state_path()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".machine-")  # created with mode 600
+    fd, tmp = tempfile.mkstemp(dir=_private_home(), prefix=".machine-")  # created with mode 600
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
@@ -556,23 +694,28 @@ def _save_state(state: dict[str, Any]) -> None:
 
 
 def _advance(prev: dict[str, Any] | None, fresh: dict[str, Any]) -> dict[str, Any]:
-    """Carry today's written sectors from the previous counter value to the ``fresh`` one."""
-    if not prev or prev.get("day") != fresh["day"] or prev.get("path") != fresh["path"]:
-        return {**fresh, "sectors": 0}  # first reading of the day: count from here
-    same_device = prev.get("device") == fresh["device"]
-    if prev.get("boot") != fresh["boot"] or (same_device and fresh["last"] < prev["last"]):
+    """Move the running total from the previous counter value to the ``fresh`` one.
+
+    The total only ever grows, whatever the date is: a day's figure is the total now minus
+    the total at that day's start.
+    """
+    if not prev or prev["path"] != fresh["path"]:
+        return {**fresh, "total": 0, "starts": {}}
+    same_device = prev["device"] == fresh["device"]
+    if prev["boot"] != fresh["boot"] or (same_device and fresh["last"] < prev["last"]):
         added = fresh["last"]  # the counter started again at 0 after the previous reading
     elif not same_device:
         added = 0  # another disk behind the same path: its earlier writes are unknown
     else:
         added = fresh["last"] - prev["last"]
-    return {**fresh, "sectors": prev["sectors"] + added}
+    return {**fresh, "total": prev["total"] + added, "starts": prev["starts"]}
 
 
 def _count_written(reading: Reading, state: dict[str, Any], src: Sources, now: float, *, start: bool) -> None:
     """Add ``writtenTodayGb`` to the drives and move the counters in ``state`` forward.
 
-    Without ``start``, a drive that has no reading from today yet is left alone.
+    ``start`` says that ``state`` is about to be stored, so a drive without a start for today
+    gets one here. Otherwise its figure is left out: there is nothing to count from.
     """
     counters = _diskstats(src)
     boot = _text(src.proc / "sys" / "kernel" / "random" / "boot_id")
@@ -581,15 +724,25 @@ def _count_written(reading: Reading, state: dict[str, Any], src: Sources, now: f
     listed = {drive["name"] for drive in reading.doc["drives"]}
     written = {name: item for name, item in state["written"].items() if name in listed}
     for drive in reading.doc["drives"]:
+        drive.pop("writtenTodayGb", None)  # from an attempt that could not be stored
         path, device = reading.devices.get(drive["name"], ("", ""))
         if device not in counters:
             continue
-        prev = written.get(drive["name"])
-        fresh = {"day": day, "path": path, "device": device, "boot": boot, "last": counters[device][1]}
-        if not start and not (prev and prev.get("day") == day and prev.get("path") == path):
-            continue
-        written[drive["name"]] = entry = _advance(prev, fresh)
-        drive["writtenTodayGb"] = round(entry["sectors"] * SECTOR_BYTES / GIB, 2)
+        fresh = {"path": path, "device": device, "boot": boot, "last": counters[device][1]}
+        entry = _advance(written.get(drive["name"]), fresh)
+        # Starts of other days are kept, so today's is still there when a clock that jumped
+        # comes back. A start made by a clock that ran ahead is replaced once its day really
+        # comes: earlier days were read after it, and it still lies ahead of now.
+        starts = {d: {**s, "left": s["left"] or d > day} for d, s in entry["starts"].items()}
+        today = starts.pop(day, None)
+        if today is None or (today["left"] and today["at"] > now):
+            if not start:
+                continue
+            today = {"at": max(0, int(now)), "total": entry["total"], "left": False}
+        starts[day] = today  # last, so the days used least recently are the ones that go
+        entry["starts"] = dict(list(starts.items())[-KEPT_DAY_STARTS:])
+        written[drive["name"]] = entry
+        drive["writtenTodayGb"] = round((entry["total"] - today["total"]) * SECTOR_BYTES / GIB, 2)
     reading.doc["drives"] = [{k: d[k] for k in _DRIVE_FIELDS if k in d} for d in reading.doc["drives"]]
     state["written"] = written
 
@@ -633,10 +786,12 @@ def build_report(
     now = time.time() if now is None else now
     reading = take_reading(src, now=now)
 
-    def finish() -> dict[str, Any]:
+    def finish(*, stored: bool) -> dict[str, Any]:
         state = load_state()
-        _count_written(reading, state, src, now, start=True)
-        rows = {row["at"]: row for row in [*state["recent"], _recent_entry(reading.doc)]}
+        _count_written(reading, state, src, now, start=stored)
+        # Rows from the future come from a clock that was wrong; they would push out every new one.
+        rows = {row["at"]: row for row in state["recent"] if row["at"] <= reading.doc["at"]}
+        rows[reading.doc["at"]] = _recent_entry(reading.doc)
         state["recent"] = [rows[at] for at in sorted(rows)][-RECENT_LIMIT:]
         return state
 
@@ -644,13 +799,13 @@ def build_report(
     if keep:
         try:
             with _state_lock():  # counters are read under the lock, so they never run backwards
-                state = finish()
+                state = finish(stored=True)
                 _save_state(state)
         except OSError as exc:
             warning = f"the reading was not kept ({exc.strerror or exc})"
-            state = finish()
+            state = finish(stored=False)
     else:
-        state = finish()
+        state = finish(stored=False)
     reporter = {"version": __version__, "intervalSec": interval_sec}
     return {**reading.doc, "recent": state["recent"], "reporter": reporter}, warning
 
