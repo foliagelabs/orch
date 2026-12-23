@@ -208,6 +208,7 @@ def dispatch_background(
         "simulate_provider": simulate_provider,
         "mock_duration": mock_duration,
         "auto_push": bool(should_push),
+        "auto_push_explicit": auto_push is not None,
     }
     spec_path = spec_dir / "spec.json"
     spec_path.write_text(json.dumps(spec, indent=2) + "\n")
@@ -544,6 +545,10 @@ def steer_run(store: Store, run_id: str, message: str) -> dict[str, Any]:
     if not Path(run["workspace_path"]).is_dir():
         raise ValueError(f"Workspace for {run_id} no longer exists (pruned?); dispatch a new run instead")
     spec = json.loads(spec_path.read_text())
+    # Keep a choice made at dispatch, else use the setting of now. Older specs do not say where their
+    # value came from: true may have been a choice, so it stays.
+    if not spec.get("auto_push_explicit", bool(spec.get("auto_push"))):
+        spec["auto_push"] = setting_bool("auto_push")
     session_id = run.get("session_id") or ""
     return run_worker_from_spec(store, spec, session_id=session_id, prompt_override=message)
 

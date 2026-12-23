@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -12,11 +13,11 @@ from typing import Any
 import unittest
 from unittest import mock
 
-from _support import HermeticTestCase
+from _support import HermeticTestCase, make_temp_repo
 
 from orch import supervisor
 from orch.store import Store
-from orch.supervisor import cancel_run, run_worker_from_spec, steer_run
+from orch.supervisor import cancel_run, dispatch_background, run_worker_from_spec, steer_run
 
 # Plays a script: ["emit", event], ["sleep", seconds], ["touch", path], ["exit", code].
 FAKE_CLI = """
@@ -276,6 +277,56 @@ class TestUnanswered(FollowUpCase):
         spec = json.loads(Path(self.orch_home / "runs" / run_id / "spec.json").read_text())
         with self.fake_cli(INIT, result("")):
             self.assertEqual(run_worker_from_spec(self.store, spec)["status"], "done")
+
+
+class TestReporting(FollowUpCase):
+    def reports(self, name: str, *, setting: bool, **spec: Any) -> bool:
+        """Does a follow-up of a run with this spec send its state while the setting has this value?"""
+        self.write_config({"auto_push": setting})
+        run_id = self.finished_run(run_id=f"app-{name}", **spec)
+        with mock.patch("orch.supervisor.push_run_best_effort") as push, mock.patch(
+            "orch.supervisor.push_usage_best_effort"
+        ):
+            self.steer(run_id, INIT, result("Done"))
+        return push.called
+
+    def test_which_follow_ups_report(self) -> None:
+        cases = [
+            # name, auto_push, chosen at dispatch (None: an old spec), setting now, reports
+            ("chosen-on", True, True, False, True),
+            ("chosen-off", False, True, True, False),
+            ("setting-was-off", False, False, True, True),
+            ("setting-was-on", True, False, False, False),
+            ("setting-still-on", True, False, True, True),
+            ("old-off-now-on", False, None, True, True),
+            ("old-off-now-off", False, None, False, False),
+            ("old-on-now-off", True, None, False, True),
+        ]
+        for name, value, explicit, now, expected in cases:
+            with self.subTest(name):
+                spec = {"auto_push": value, **({} if explicit is None else {"auto_push_explicit": explicit})}
+                self.assertEqual(self.reports(name, setting=now, **spec), expected)
+
+    def test_dispatch_stores_where_the_choice_came_from(self) -> None:
+        repo = make_temp_repo(self.base)
+        self.write_config({"auto_push": True})
+        cases = [(None, (True, False)), (True, (True, True)), (False, (False, True))]
+        with mock.patch("orch.supervisor.subprocess.run", side_effect=self.no_worker):
+            for choice, expected in cases:
+                with self.subTest(choice=choice):
+                    run = dispatch_background(
+                        self.store, repo=str(repo), provider="mock", title="t", prompt="p", auto_push=choice
+                    )
+                    spec = json.loads((self.orch_home / "runs" / run["run_id"] / "spec.json").read_text())
+                    self.assertEqual((spec["auto_push"], spec["auto_push_explicit"]), expected)
+
+    _real_run = staticmethod(subprocess.run)
+
+    def no_worker(self, argv: list[str], *args: Any, **kwargs: Any) -> Any:
+        """Everything as usual (git), but the detached supervisor is not started."""
+        if "orch.supervisor" in argv:
+            return subprocess.CompletedProcess(argv, 0)
+        return self._real_run(argv, *args, **kwargs)
 
 
 if __name__ == "__main__":
