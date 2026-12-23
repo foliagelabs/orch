@@ -1,0 +1,12 @@
+[Unit]
+Description=Run orch machine reading every minute
+Documentation=https://github.com/foliagelabs/orch#machine-readings
+
+[Timer]
+OnCalendar=*:0/1
+# The default accuracy is one minute, which would make the readings uneven.
+AccuracySec=5s
+Unit=orch-machine.service
+
+[Install]
+WantedBy=timers.target

@@ -232,6 +232,7 @@ class Store:
             "effort",
             "dispatched_by",
             "prompt",
+            "title",
         }
         json_map = {
             "subagents": "subagents_json",

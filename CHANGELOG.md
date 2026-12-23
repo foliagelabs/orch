@@ -6,6 +6,31 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- `orch machine` shows one reading of the computer it runs on: processor, load, memory, AMD and NVIDIA
+  graphics cards, and drives. `orch report-machine` keeps the last 15 readings and sends one document to the
+  status webhook (collection `machine-readings`). What cannot be read is left out, never sent as 0.
+- `drives` setting in `config.json` to choose the drives in a reading, with an optional daily write budget
+  and `"free": false` for a disk that should stay asleep.
+- `systemd/orch-machine.service` and `systemd/orch-machine.timer` for a reading every minute, a launchd
+  example in the README, and an `orch doctor` line that says whether readings can be taken.
+- `orch steer --title "<new title>"`, and an optional `title` in the `orch_steer` MCP tool, give the run a new
+  title. An event records the change.
+
+### Changed
+
+- A follow-up now reports to the webhook according to the `auto_push` setting of now, unless the choice was
+  made when the run was dispatched. Runs from before reporting was switched on therefore report again.
+
+### Fixed
+
+- A follow-up to a Claude Code session is no longer lost when the earlier turn left background tasks behind.
+  Claude Code first takes a turn of its own about those tasks, and orch took the end of that turn for the
+  answer.
+- A follow-up that ends with no text, no tool call and no error is now `failed` and says so. It used to be
+  `done` with an empty summary.
+
 ## [0.1.0] - 2026-12-19
 
 First public release, licensed under the Apache License 2.0 (Apache-2.0).

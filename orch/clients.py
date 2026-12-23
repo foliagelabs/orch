@@ -16,6 +16,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from typing import Any
 
 from .config import load_config, setting
@@ -330,10 +331,20 @@ def _tool_summary(name: str, inp: dict[str, Any]) -> str:
 
 
 class EventTracker:
-    """Normalize stream-json events from Codex, Claude Code, Antigravity, and mock workers."""
+    """Normalize stream-json events from Codex, Claude Code, Antigravity, and mock workers.
 
-    def __init__(self, provider: str):
+    With ``resumed`` (a follow-up in an existing Claude Code session) a ``result`` is not always the
+    answer: the CLI may first take a turn of its own, for example about background tasks that the
+    earlier process left behind. Such a result has the origin ``task-notification``.
+    """
+
+    def __init__(self, provider: str, *, resumed: bool = False):
         self.provider = provider
+        self.resumed = resumed and provider == "claude"
+        self.result_at = 0.0  # monotonic time of the latest result (resumed sessions only)
+        self.own_turn_only = False  # the latest result answers the CLI's own notification, not our message
+        self._answer: tuple[str, str, str | None, bool] | None = None
+        self._active = False  # the main agent wrote text or used a tool in this turn
         self.session_id = ""
         self.reported_model = ""
         self.current_step = "Running"
@@ -344,6 +355,13 @@ class EventTracker:
         self.result: str | None = None
         self.problem: str | None = None
         self.final_text = ""
+
+    @property
+    def answered(self) -> bool:
+        """Did the turn give anything back: text, however short, or a tool call?"""
+        if self.own_turn_only:
+            return False
+        return self._active or bool(self.result and self.final_text.strip())
 
     def subagent_list(self) -> list[dict[str, Any]]:
         return list(self.subagents.values())
@@ -433,6 +451,7 @@ class EventTracker:
             self.current_step = str(obj.get("step") or "Initialized")
             self._emit_event("step", self.current_step, actor="coordinator")
         elif kind == "step":
+            self._active = True
             self.current_step = str(obj.get("step") or self.current_step)
             self.metrics["toolCalls"] = self.metrics.get("toolCalls", 0) + 1
             self._emit_event("tool", self.current_step, actor=str(obj.get("actor") or "coordinator"))
@@ -484,6 +503,8 @@ class EventTracker:
             item = obj.get("item") or {}
             itype = str(item.get("type") or "")
             done = kind == "item.completed"
+            if itype not in ("", "agent_message", "reasoning", "error"):
+                self._active = True
             if itype == "command_execution":
                 cmd = str(item.get("command") or "").strip()
                 self.current_step = f"Running: {cmd[:80]}" if (not done and cmd) else ("Running command" if not done else "Command finished")
@@ -518,6 +539,7 @@ class EventTracker:
             elif itype == "agent_message":
                 text = _extract_text(item.get("text") or item.get("content") or "", 480)
                 if text:
+                    self._active = True
                     self.final_text = str(item.get("text") or self.final_text)
                     self._emit_event("message", text, actor="coordinator")
             elif itype == "reasoning":
@@ -534,7 +556,27 @@ class EventTracker:
             self.current_step = "Completed"
             self.result = "done"
 
+    def _settle_resumed(self, obj: dict[str, Any]) -> None:
+        """Sort a result of a resumed session: the answer to our message, or the CLI's own turn."""
+        self.result_at = time.monotonic()
+        origin = obj.get("origin")
+        if not (isinstance(origin, dict) and origin.get("kind") == "task-notification"):
+            self.own_turn_only = False
+            self._answer = (self.result or "", self.final_text, self.problem, self._active)
+        elif self._answer:
+            # A notification that came after the answer: the answer stands.
+            self.result, self.final_text, self.problem, self._active = self._answer
+        else:
+            self.own_turn_only = True
+            self.final_text = ""
+
     def _feed_claude(self, kind: Any, obj: dict[str, Any]) -> None:
+        new_turn = (kind == "system" and obj.get("subtype") == "init") or (
+            kind in ("assistant", "user") and not obj.get("parent_tool_use_id")
+        )
+        if self.resumed and self.result and new_turn:
+            self.result = self.problem = None
+            self.own_turn_only = self._active = False
         if kind == "system" and obj.get("subtype") == "init":
             self.session_id = str(obj.get("session_id") or self.session_id)
             if obj.get("model"):
@@ -548,10 +590,14 @@ class EventTracker:
             msg = obj.get("message") or {}
             if msg.get("model"):
                 self.reported_model = str(msg["model"])
+            # "<synthetic>" marks text that the CLI wrote itself, without asking the model.
+            by_main_agent = not parent and msg.get("model") != "<synthetic>"
             for block in msg.get("content") or []:
                 if not isinstance(block, dict):
                     continue
                 btype = block.get("type")
+                if by_main_agent and (btype == "tool_use" or (btype == "text" and str(block.get("text") or "").strip())):
+                    self._active = True
                 if btype == "tool_use":
                     tname = str(block.get("name") or "tool")
                     tid = str(block.get("id") or f"tool-{self.metrics['toolCalls']+1}")
@@ -615,6 +661,8 @@ class EventTracker:
             self.result = "done" if ok else "failed"
             if not ok:
                 self.problem = classify_error(obj.get("error") or self.final_text) or "claude failure"
+            if self.resumed:
+                self._settle_resumed(obj)
 
     def _feed_agy(self, kind: Any, obj: dict[str, Any]) -> None:
         if kind == "init":
@@ -632,6 +680,8 @@ class EventTracker:
             self._emit_event("step", "Antigravity conversation initialized", actor="coordinator")
         elif kind == "step_update":
             step = obj.get("step_update") or {}
+            if step.get("tool_name"):
+                self._active = True
             tname = str(step.get("tool_name") or "step")
             state = str(step.get("state") or "")
             idx = str(step.get("step_index") or len(self.subagents) + 1)
@@ -661,6 +711,7 @@ class EventTracker:
         elif kind in ("message", "assistant", "text"):
             text = _extract_text(obj.get("text") or obj.get("message") or obj.get("content") or "", 480)
             if text:
+                self._active = True
                 self._emit_event("message", text, actor=str(obj.get("actor") or "coordinator"))
         elif kind == "result":
             r = obj.get("result") or obj

@@ -49,6 +49,7 @@ steer, verify, and cancel the others over MCP.
 - [Configuration](#configuration)
 - [Safety model](#safety-model)
 - [Usage tracking and privacy contract](#usage-tracking-and-privacy-contract)
+- [Machine readings](#machine-readings)
 - [Webhook protocol](#webhook-protocol)
 - [Platform support](#platform-support)
 - [Development](#development)
@@ -125,7 +126,7 @@ stateDiagram-v2
     [*] --> starting: dispatch
     starting --> running: supervisor launches the CLI
     running --> done: result received
-    running --> failed: error or non-zero exit
+    running --> failed: error, non-zero exit, or unanswered follow-up
     running --> deadline: timeout exceeded
     running --> cancelled: orch cancel
     done --> running: orch steer
@@ -178,6 +179,19 @@ orch board          # http://127.0.0.1:4410/agents
 own clone; review the result with `orch inspect <run-id>` and `git -C <workspace> log -p`, then push or
 merge the `orch/<run-id>` branch yourself.
 
+### Follow-ups
+
+`orch steer <run-id> "<message>"` sends one more message to the session of a finished run and waits for the
+answer. `--title "<new title>"` also gives the run a new title.
+
+- A follow-up is for finishing or fixing the same piece of work. A new piece of work deserves a new run with
+  its own title.
+- A run's background processes end with it. So a run should not end while its tests are still waiting: tell
+  the agent to wait for them.
+- A follow-up that gets no answer (no text, no tool call, no error) ends as `failed`. Send it again.
+- A follow-up reports to the webhook if the run was dispatched with `--push`, and otherwise if `auto_push`
+  is on now. A run dispatched over MCP with `push: false` stays silent.
+
 ## Drive everything from one window (MCP)
 
 Register `orch mcp` once in the CLI you use as your main window, then ask it in plain language to
@@ -204,7 +218,7 @@ status to your webhook from MCP-dispatched runs, add `ORCH_PUSH_DASHBOARD=1` to 
 | `orch_dispatch`  | Starts an isolated solo agent or native swarm (`repo`, `title`, `prompt`, optional `provider`, `mode`, `model`, `effort`, `max_subagents`, `timeout_sec`, `isolation`, `yolo`, `claude_teams`, `push`). |
 | `orch_status`    | Returns active and recent runs grouped by operator and host, or one run by `run_id`.          |
 | `orch_inspect`   | Returns a run's summary, subagents, git diffstat, and recent events.                          |
-| `orch_steer`     | Sends a follow-up turn to a finished run's session (blocks until the turn completes).         |
+| `orch_steer`     | Sends a follow-up turn to a finished run's session (blocks until the turn completes). Optional `title` renames the run. |
 | `orch_verify`    | Runs the workspace's `tools/gate.sh` under the local build lock.                              |
 | `orch_cancel`    | Stops an active run and its whole cgroup scope or process group.                              |
 
@@ -219,13 +233,13 @@ Run `orch <command> --help` for every flag.
 | Command | Purpose |
 | --- | --- |
 | `orch init [--workspace-root DIR] [--provider P] [--status-url URL] [--print] [--force]` | Write a commented starter `~/.config/orch/config.json` (mode 600). Refuses to overwrite without `--force`. |
-| `orch doctor [--auth] [--json]` | Check Python, git, disk space, containment, config, webhook, secrets file permissions, provider CLIs, and tmux. Output is safe to paste into issues. |
+| `orch doctor [--auth] [--json]` | Check Python, git, disk space, containment, machine readings, config, webhook, secrets file permissions, provider CLIs, and tmux. Output is safe to paste into issues. |
 | `orch preflight [PROVIDER ...] [--json]` | Check CLI versions and logins without spending tokens. |
 | `orch dispatch --repo R --title T --prompt P [...]` | Start a run. Key flags: `--provider claude\|codex\|agy\|mock`, `--mode solo\|swarm`, `--model`, `--effort`, `--max-subagents N`, `--timeout SEC`, `--yolo`, `--claude-teams`, `--simulate` (mock), `--push`, `--wait`, `--json`. |
 | `orch status [--json] [--limit N]` | Active and recent runs grouped by `@operator · host`. |
 | `orch watch [--interval SEC]` | Full-screen live terminal monitor. |
 | `orch inspect RUN_ID` | Run document, workspace diffstat, and events as JSON. |
-| `orch steer RUN_ID MESSAGE` | Resume a finished run's session with a follow-up prompt. |
+| `orch steer RUN_ID MESSAGE [--title TITLE]` | Resume a finished run's session with a [follow-up](#follow-ups) prompt, and optionally rename the run. |
 | `orch verify RUN_ID [--command CMD ...]` | Run `tools/gate.sh` (or a custom command) in the workspace under a `flock` build lock. |
 | `orch cancel RUN_ID` | Stop an active run (never signals finished runs). |
 | `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Skips active runs, uncommitted work, and unpushed commits unless `--force`. |
@@ -233,6 +247,8 @@ Run `orch <command> --help` for every flag.
 | `orch board [--host H] [--port P]` | Serve the read-only web board (default `127.0.0.1:4410`). |
 | `orch ui [--session NAME] [--front-door CLI]` | tmux layout: your main CLI on the left, `orch watch` on the right. |
 | `orch sync-usage [--dry-run] [--json] [--days N] [--machine NAME] [--no-limits]` | Collect local usage and quotas; POST them when a webhook is configured. |
+| `orch machine [--json]` | Show one reading of this machine: processor, memory, graphics cards, drives. Sends and changes nothing. |
+| `orch report-machine [--dry-run] [--interval SEC]` | Take a reading, keep it in a short history, and POST one document to the webhook. |
 | `orch export-dashboard [--out FILE]` | Print run documents exactly as the webhook would receive them (offline). |
 | `orch push-dashboard` / `orch push-usage` | POST run documents / orch-run usage to the webhook. |
 | `orch mcp` | Run the stdio MCP server. |
@@ -278,7 +294,11 @@ keys that start with `//` are comments.
   "auto_push": false,                   // stream run snapshots during runs
   "hash_salt": "orch:",                 // salt for hashed account identities
   "include_roots": [],                  // usage scope; empty = every local project
-  "project_map": { "~/code/monorepo/services": "services" }  // path prefix -> usage label
+  "project_map": { "~/code/monorepo/services": "services" },  // path prefix -> usage label
+  "drives": [                           // drives in machine readings (default: home folder and /)
+    { "name": "home", "path": "~", "role": "home", "write_cap_gb": 80 },
+    { "name": "archive", "path": "/srv/archive", "role": "archive", "free": false }
+  ]
 }
 ```
 
@@ -287,7 +307,7 @@ keys that start with `//` are comments.
 | `ORCH_HOME` | Data directory (default `$XDG_DATA_HOME/orch`, else `~/.local/share/orch`). |
 | `ORCH_CONFIG_DIR` | Config directory (default `$XDG_CONFIG_HOME/orch`, else `~/.config/orch`). |
 | `ORCH_WORKSPACE_ROOT`, `ORCH_DEFAULT_PROVIDER` | Override `workspace_root` / `default_provider`. |
-| `ORCH_OPERATOR`, `ORCH_HOST`, `ORCH_MACHINE` | Override the board labels and the usage machine name. |
+| `ORCH_OPERATOR`, `ORCH_HOST`, `ORCH_MACHINE` | Override the board labels and the machine name in usage rows and machine readings. |
 | `ORCH_DISPATCHED_BY` | Label recorded as `dispatchedBy` on CLI runs (MCP uses the client name). |
 | `ORCH_STATUS_URL` | Webhook base URL. There is no default: publishing is strictly opt-in. |
 | `ORCH_STATUS_TOKEN` | Bearer token for the webhook (environment or `status.env` only). |
@@ -312,6 +332,7 @@ Files orch reads and writes:
 | `~/.local/share/orch/workspaces/<run-id>/` | Isolated clones (reclaim with `orch prune`). |
 | `~/.local/share/orch/runs/<run-id>/` | Run spec and supervisor log. |
 | `~/.local/share/orch/usage/` | Incremental usage offsets and the local account timeline. |
+| `~/.local/share/orch/machine.json` | The last 15 machine readings and today's write counters (mode 600, written by `orch report-machine`). |
 
 A broken `config.json` is an error, never silently ignored: settings such as `include_roots` limit what
 data may leave your machine, so orch fails closed (exit code 2) instead of falling back to defaults.
@@ -380,6 +401,90 @@ only selected trees; anything outside them is excluded.
 5. Nothing leaves the machine unless you configure a webhook; `--dry-run` never touches the network or
    on-disk caches.
 
+## Machine readings
+
+`orch machine` shows how the computer itself is doing, and `orch report-machine` sends the same reading to
+your webhook, with the last 15 readings as a short history.
+
+```bash
+orch machine                       # table; "-" marks what could not be read
+orch machine --json                # the same reading as JSON
+orch report-machine --dry-run      # the exact document, sent and stored nowhere
+orch report-machine                # keep the reading and POST it to the configured webhook
+```
+
+| Value | Linux | macOS |
+| --- | --- | --- |
+| Processor, load, memory, uptime | `/proc` | `sysctl`, `vm_stat`, `iostat` |
+| AMD graphics cards | `/sys/class/drm` | not read |
+| NVIDIA graphics cards | `nvidia-smi`, when installed | not read |
+| Free space | `statvfs` | `statvfs` |
+| Written today | `/proc/diskstats` | not read |
+
+- **Left out, never 0.** A value that cannot be read is missing from the document. Every external tool and
+  every look at a drive has a time limit, so a missing tool or a drive that does not answer cannot hang a
+  reading; a look at a drive that cannot even be stopped is not repeated while it lives. A graphics card that
+  is powered down is listed without its sensors, so a reading never wakes it. One reading takes about half a
+  second on Linux and a little over one second on macOS.
+- **Units.** Names ending in `Mb` are MiB (as in `free -m`), names ending in `Gb` are GiB (as in `df -h`).
+  Used memory is total minus available on Linux; on macOS it is app, wired, and compressed memory.
+- **Written today** counts what was written to the partition (or whole disk) since the first
+  `orch report-machine` after local midnight, so it needs the scheduled command below. Until that
+  report is stored the value is missing. It carries on across a reboot and a clock that was wrong for a while.
+  Writes between the last reading before a shutdown and the shutdown itself are not seen.
+- **Privacy.** The document holds the machine name, graphics card models, and the drive names and roles you
+  choose. Paths, device names, and serial numbers are never sent.
+
+By default the drives are the filesystem of your home folder, plus `/` when that is another filesystem. To
+choose them yourself, set `drives` in `config.json`; an empty list reports none.
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Required and unique. Sent as is. |
+| `path` | Required: any folder on the drive, absolute or starting with `~`. Never sent. For a drive that is not always mounted, choose a folder that exists only while it is, or you will read the disk underneath. |
+| `role` | Optional label such as `system`, `data`, or `archive`. |
+| `write_cap_gb` | Optional daily write budget, sent as `writeCapGb` for your endpoint to compare. orch does not enforce it. |
+| `free` | `false` lists the drive without touching it, so a sleeping disk stays asleep: no free space and no written amount. |
+
+### Every minute with systemd
+
+```bash
+orch report-machine --dry-run                 # check first
+mkdir -p ~/.config/systemd/user
+cp systemd/orch-machine.service systemd/orch-machine.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now orch-machine.timer
+journalctl --user -u orch-machine.service -n 20 --no-pager   # problems only
+```
+
+If you change the timer, pass the new spacing with `--interval SEC`: it is sent as `intervalSec`, which tells
+your endpoint when the next reading is due.
+
+### Every minute with launchd (macOS)
+
+Save this as `~/Library/LaunchAgents/com.example.orch-machine.plist`, then run
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.orch-machine.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.orch-machine</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" exec orch report-machine</string>
+  </array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>15</integer>
+</dict>
+</plist>
+```
+
 ## Webhook protocol
 
 Any HTTPS endpoint you control can receive orch data; there is no hosted service. With `status_url` set,
@@ -407,6 +512,7 @@ CF-Access-Client-Id / CF-Access-Client-Secret    (when configured)
 | `usage` | `sync-usage`, `push-usage` | Daily token totals per machine, project, account, and model. |
 | `accounts` | `sync-usage`, `push-usage` | Hashed account with optional masked email or owner label, tier, and quota windows. |
 | `machines` | `sync-usage` | Per-machine heartbeat with price metadata and the active Claude rate-limit windows. |
+| `machine-readings` | `report-machine` | Latest reading of one machine with a short history (see [Machine readings](#machine-readings)). |
 
 ```jsonc
 // agents
@@ -440,7 +546,22 @@ CF-Access-Client-Id / CF-Access-Client-Secret    (when configured)
   "lastMachine": "dev-workstation", "lastSeen": "2026-12-19T10:20:00+00:00",
   "limits": {"windows": [{"key": "five_hour", "label": "5-hour", "used_percentage": 37, "resets_at": 1797683400}]}
 }
+
+// machine-readings (one document per machine; what cannot be read is left out)
+{
+  "id": "dev-workstation", "machine": "dev-workstation", "at": "2026-12-19T10:20:00Z", "os": "linux",
+  "uptimeSec": 86400, "cpuPct": 12.5, "load1": 1.25,
+  "memory": {"usedMb": 12000, "totalMb": 32000},
+  "gpus": [{"name": "<card model>", "vramTotalMb": 16384, "vramUsedMb": 2048, "temperatureC": 51.0, "busyPct": 7.0}],
+  "drives": [{"name": "home", "role": "home", "freePct": 41.5, "freeGb": 380.2, "writtenTodayGb": 12.31, "writeCapGb": 80}],
+  "recent": [{"at": "2026-12-19T10:19:00Z", "gpuTemperatureC": 50.0, "vramUsedMb": 2040, "cpuPct": 9.8, "memoryUsedMb": 11950}],
+  "reporter": {"version": "0.1.0", "intervalSec": 60}
+}
 ```
+
+In `machine-readings`, `recent` holds at most 15 rows, oldest first, and ends with the current reading; with
+several graphics cards its rows follow the card with the most memory, also while that card is powered down
+(the rows then have no graphics values).
 
 `lane` is the project label described in [Usage tracking](#usage-tracking-and-privacy-contract). Run
 documents contain prompts and summaries, so only publish them to an endpoint you trust.
