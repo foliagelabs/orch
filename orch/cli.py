@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from http.client import HTTPException
 import json
 from pathlib import Path
 import shlex
@@ -16,13 +17,15 @@ from .board import create_server, is_loopback_host
 from .clients import PROVIDERS, REAL_PROVIDERS, preflight
 from .config import ConfigError, config_path, setting, starter_config, tilde, write_starter_config
 from .doctor import format_checks, run_checks, summarize
+from .machine import COLLECTION as MACHINE_COLLECTION
+from .machine import DEFAULT_INTERVAL_SEC, SEND_TIMEOUT_SEC, build_report, current_reading, format_reading
 from .mcp_server import serve_stdio
 from .prune import DEFAULT_OLDER_THAN_DAYS, format_report, parse_statuses, prune_workspaces
 from .push import push_to_dashboard, push_usage_to_dashboard
 from .store import Store
 from .supervisor import cancel_run, dispatch_background, steer_run, verify_run
 from .usage_sync import sync_usage_to_dashboard
-from .webhook import InsecureWebhook, WebhookNotConfigured, resolve_webhook
+from .webhook import InsecureWebhook, WebhookNotConfigured, post_batch, resolve_webhook
 from .workspace import inspect_workspace
 
 
@@ -87,6 +90,13 @@ def _default_front_door() -> str:
     preferred = setting("default_provider", None)
     candidates = ([preferred] if preferred in REAL_PROVIDERS else []) + list(REAL_PROVIDERS)
     return next((p for p in candidates if shutil.which(p)), "bash")
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be above 0")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -213,6 +223,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the full privacy-safe payload (works offline when no webhook is configured)",
     )
 
+    p_mach = sub.add_parser("machine", help="Show one reading of this machine (sends and changes nothing)")
+    p_mach.add_argument("--json", action="store_true")
+
+    p_rep = sub.add_parser("report-machine", help="Take a reading of this machine, keep it, and POST it")
+    p_rep.add_argument("--dry-run", action="store_true", help="Print the document; never send or keep it")
+    p_rep.add_argument(
+        "--interval",
+        type=_positive_int,
+        default=DEFAULT_INTERVAL_SEC,
+        metavar="SEC",
+        help=f"How often you schedule this command, passed on as intervalSec (default: {DEFAULT_INTERVAL_SEC})",
+    )
+
     sub.add_parser("mcp", help="Run the stdio MCP server for single-window orchestration")
     return ap
 
@@ -272,6 +295,14 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.cmd == "mcp":
         return serve_stdio(Store())
+
+    if args.cmd == "machine":
+        doc = current_reading()
+        print(json.dumps(doc, indent=2, ensure_ascii=False) if args.json else format_reading(doc))
+        return 0
+
+    if args.cmd == "report-machine":
+        return _report_machine(args)
 
     store = Store()
 
@@ -436,6 +467,23 @@ def _run(args: argparse.Namespace) -> int:
         return _sync_usage(store, args)
 
     return 1
+
+
+def _report_machine(args: argparse.Namespace) -> int:
+    hook = None if args.dry_run else resolve_webhook()
+    doc, warning = build_report(interval_sec=args.interval, keep=hook is not None)
+    if hook is None:
+        print(json.dumps(doc, indent=2, ensure_ascii=False))
+        return 0
+    if warning:
+        print(f"orch: {warning}", file=sys.stderr)
+    try:
+        written = post_batch(hook, MACHINE_COLLECTION, [doc], timeout=SEND_TIMEOUT_SEC)
+    except (OSError, HTTPException) as exc:
+        print(f"orch: webhook request failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"{doc['machine']}: {MACHINE_COLLECTION}={written}")
+    return 0
 
 
 def _sync_usage(store: Store, args: argparse.Namespace) -> int:

@@ -1,4 +1,4 @@
-"""Optional status webhook client (agents, usage, accounts, machines).
+"""Optional status webhook client (agents, usage, accounts, machines, readings).
 
 orch works fully offline. When a webhook is configured, snapshots are POSTed as JSON
 arrays (chunks of 200) to ``<status_url>/api/status/<collection>/_batch``; see the

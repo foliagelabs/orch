@@ -14,6 +14,7 @@ Locations (both XDG-aware):
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ _STRING_KEYS = {
 }
 # Keys that must never live in config.json (they belong in env vars or the status env file).
 _SECRET_KEYS = {"status_token", "token", "write_secret", "status_write_secret", "cf_access_client_secret"}
+_DRIVE_KEYS = {"name", "path", "role", "write_cap_gb", "free"}
 
 
 class ConfigError(ValueError):
@@ -89,6 +91,42 @@ def config_path(home: Path | None = None) -> Path:
     return config_dir(home) / "config.json"
 
 
+def _drives_problem(drives: Any) -> str | None:
+    """Why the ``drives`` setting is not usable, or None.
+
+    Unknown keys are refused: a misspelled ``free`` would wake a disk that should stay asleep.
+    """
+    if not isinstance(drives, list) or not all(isinstance(d, dict) for d in drives):
+        return '"drives" must be a list of objects like {"name": "data", "path": "/srv/data"}'
+    names: set[str] = set()
+    for i, drive in enumerate(drives):
+        where = f'"drives[{i}]"'
+        unknown = sorted(drive.keys() - _DRIVE_KEYS)
+        if unknown:
+            return f'{where} has an unknown key "{unknown[0]}" (allowed: {", ".join(sorted(_DRIVE_KEYS))})'
+        for key in ("name", "path"):
+            if not isinstance(drive.get(key), str) or not drive[key].strip():
+                return f'{where} needs a "{key}" (a non-empty string)'
+        try:
+            absolute = expand_path(drive["path"]).is_absolute()
+        except RuntimeError:  # "~someone" for an unknown user
+            absolute = False
+        if not absolute:
+            return f'{where}: "path" must be an absolute path or start with "~"'
+        if drive["name"] in names:
+            return f'{where}: the name "{drive["name"]}" is used twice'
+        names.add(drive["name"])
+        if "role" in drive and not isinstance(drive["role"], str):
+            return f'{where}: "role" must be a string'
+        if "free" in drive and not isinstance(drive["free"], bool):
+            return f'{where}: "free" must be true or false'
+        if "write_cap_gb" in drive:
+            cap = drive["write_cap_gb"]
+            if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap <= 0:
+                return f'{where}: "write_cap_gb" must be a number above 0'
+    return None
+
+
 def _validate(cfg: dict[str, Any], path: Path) -> dict[str, Any]:
     def bad(msg: str) -> ConfigError:
         return ConfigError(f"{path}: {msg} (see {DOC_URL})")
@@ -117,6 +155,10 @@ def _validate(cfg: dict[str, Any], path: Path) -> dict[str, Any]:
         )
         if not ok:
             raise bad('"memory_limits" must look like {"solo": ["4G", "8G"], "swarm": ["12G", "16G"]}')
+    if clean.get("drives") is not None:
+        problem = _drives_problem(clean["drives"])
+        if problem:
+            raise bad(problem)
     return clean
 
 

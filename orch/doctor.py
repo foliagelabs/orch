@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .clients import REAL_PROVIDERS, preflight
 from .config import ConfigError, config_path, data_dir, load_config, tilde, workspace_root
+from .machine import describe_reading, take_reading
 from .supervisor import probe_systemd_scope
 from .webhook import InsecureWebhook, WebhookNotConfigured, env_file_path, resolve_webhook
 
@@ -65,6 +66,16 @@ def _containment_check() -> dict[str, str]:
         return _check("containment", OK, "systemd-run --user --scope: cgroup v2 memory caps per run")
     status = WARN if sys.platform.startswith("linux") else INFO
     return _check("containment", status, f"process-group fallback, no memory caps ({why})")
+
+
+def _machine_check() -> dict[str, str]:
+    try:
+        complete, detail = describe_reading(take_reading())
+    except ConfigError:
+        return _check("machine", WARN, "no readings until config.json is fixed")
+    except RuntimeError as exc:
+        return _check("machine", INFO, str(exc))
+    return _check("machine", OK if complete else WARN, detail)
 
 
 def _config_checks() -> list[dict[str, str]]:
@@ -132,6 +143,7 @@ def run_checks(*, auth: bool = False, store_root: Path | None = None) -> list[di
         checks.append(_check("git", FAIL, "git not found on PATH (required for isolated workspaces)"))
     checks.append(_store_check(store_root or data_dir()))
     checks.append(_containment_check())
+    checks.append(_machine_check())
     checks.extend(_config_checks())
     checks.extend(_provider_checks(auth))
     checks.append(_check("tmux", OK if shutil.which("tmux") else INFO, "available for `orch ui`" if shutil.which("tmux") else "not found (only needed for `orch ui`)"))
