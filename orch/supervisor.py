@@ -37,6 +37,11 @@ CGROUP_LIMITS = {
 DEFAULT_LIMITS = ("8G", "12G")
 SWAP_MAX = "512M"
 SCOPE_PREFIX = "orch-"
+# After a result in a resumed Claude Code session: how long to wait quietly for one more turn.
+RESULT_GRACE = 3.0
+# The same when that result only answered the CLI's own notification, so our message is still to come.
+MESSAGE_GRACE = 30.0
+UNANSWERED = "The follow-up was not answered; send it again."
 
 
 def memory_limits(mode: str) -> tuple[str, str]:
@@ -282,7 +287,7 @@ def run_worker_from_spec(
     env["PYTHONPATH"] = f"{pkg_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_root
     env["ORCH_RUN_ID"] = run_id
 
-    tracker = EventTracker(provider)
+    tracker = EventTracker(provider, resumed=bool(session_id))
     existing = store.get_run(run_id) or {}
     if existing.get("subagents") and session_id:
         for item in existing["subagents"]:
@@ -382,15 +387,23 @@ def run_worker_from_spec(
                 if current and current["status"] == "cancelled":
                     status = "cancelled"
                     break
+                answer_ready = bool(tracker.result) and not tracker.own_turn_only
                 if now_m >= deadline:
-                    status = "deadline"
+                    status = tracker.result if answer_ready else "deadline"
+                    break
+                if tracker.result and now_m - tracker.result_at >= (RESULT_GRACE if answer_ready else MESSAGE_GRACE):
+                    status = tracker.result
                     break
                 if not sel.get_map():
                     if proc.poll() is not None:
                         break
                     time.sleep(0.05)
                     continue
-                for key, _ in sel.select(min(0.25, max(0.05, deadline - now_m))):
+                exited = bool(tracker.result) and proc.poll() is not None  # asked first, so nothing written is missed
+                ready = sel.select(min(0.25, max(0.05, deadline - now_m)))
+                if exited and not ready:
+                    break  # only a leftover child still holds the pipe
+                for key, _ in ready:
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
                         sel.unregister(key.fileobj)
@@ -418,7 +431,7 @@ def run_worker_from_spec(
                         except ValueError:
                             continue
                     sync_live(force=False)
-                if tracker.result:
+                if tracker.result and not tracker.resumed:
                     status = tracker.result
                     break
                 if now_m - last_flush >= 5.0:
@@ -440,12 +453,18 @@ def run_worker_from_spec(
     if latest and latest["status"] == "cancelled":
         status = "cancelled"
     elif status is None:
-        status = "done" if proc.returncode == 0 else "failed"
+        status = tracker.result or ("done" if proc.returncode == 0 else "failed")
     if status == "done" and proc.returncode not in (0, None):
         status = "failed"
+    unanswered = status == "done" and prompt_override is not None and not tracker.answered
+    if unanswered:
+        status = "failed"
+        tracker.current_step = "Not answered"
 
     err_msg = ""
-    if status == "failed":
+    if unanswered:
+        err_msg = UNANSWERED
+    elif status == "failed":
         err_msg = tracker.problem or (stderr_lines[-1] if stderr_lines else f"exit code {proc.returncode}")
     elif status == "deadline":
         err_msg = f"exceeded {timeout_sec}s deadline"
@@ -489,6 +508,10 @@ def run_worker_from_spec(
     if auto_push:
         push_run_best_effort(store, run_id)
         push_usage_best_effort(store)
+    try:
+        proc.wait(timeout=5)  # a process that we had to end must not stay behind as a zombie
+    except subprocess.TimeoutExpired:
+        pass
     return final or {}
 
 
