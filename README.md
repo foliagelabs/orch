@@ -547,7 +547,8 @@ CF-Access-Client-Id / CF-Access-Client-Secret    (when configured)
 ```
 
 In `machine-readings`, `recent` holds at most 15 rows, oldest first, and ends with the current reading; with
-several graphics cards its rows follow the card with the most memory.
+several graphics cards its rows follow the card with the most memory, also while that card is powered down
+(the rows then have no graphics values).
 
 `lane` is the project label described in [Usage tracking](#usage-tracking-and-privacy-contract). Run
 documents contain prompts and summaries, so only publish them to an endpoint you trust.

@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -165,18 +166,21 @@ class TestLinuxReading(MachineTestCase):
         self.write_card(**{"power/runtime_status": "suspended"})
         self.assertEqual(take_reading(now=NOON).doc["gpus"], [{"name": "AMD GPU", "vramTotalMb": 8192}])
 
-    def test_nvidia_rows_and_history_follow_the_largest_card(self) -> None:
-        rows = "Example 200, 24576, 1000, 60, 5\nExample 50, 4096, [N/A], [N/A], [Not Supported]\nbroken line\n"
+    def test_nvidia_rows(self) -> None:
+        rows = (
+            "00000000:0A:00.0, Example 200, 24576, 1000, 60, 5\n"
+            "00010000:02:00.0, Example 50, 4096, [N/A], [N/A], [Not Supported]\nbroken line\n"
+        )
+        cards = machine._nvidia_cards(rows, [])
+        self.assertEqual([c.address for c in cards], ["0000:0a:00.0", "10000:02:00.0"])  # as /sys writes them
         self.assertEqual(
-            machine._nvidia_gpus(rows),
+            [c.gpu for c in cards],
             [
                 {"name": "Example 200", "vramTotalMb": 24576, "vramUsedMb": 1000, "temperatureC": 60.0, "busyPct": 5.0},
                 {"name": "Example 50", "vramTotalMb": 4096},
             ],
         )
-        self.assertEqual(machine._nvidia_gpus(None), [])
-        doc = {"at": "x", "gpus": list(reversed(machine._nvidia_gpus(rows)))}
-        self.assertEqual(machine._recent_entry(doc), {"at": "x", "gpuTemperatureC": 60.0, "vramUsedMb": 1000})
+        self.assertEqual(machine._nvidia_cards(None, []), [])
 
     def test_a_tool_or_drive_that_hangs_costs_only_the_time_limit(self) -> None:
         self.write_proc()
@@ -194,34 +198,75 @@ class TestLinuxReading(MachineTestCase):
         self.assertNotIn("gpus", reading.doc)
         self.assertEqual(reading.unanswered, ["data"])
 
+    def nvidia_card(self, address: str, status: str, **files: str) -> None:
+        files = {"vendor": "0x10de", "class": "0x030000", "device": "0xabcd", "power/runtime_status": status, **files}
+        for name, text in files.items():
+            put(self.src.sys / "bus" / "pci" / "devices" / address / name, text + "\n")
+
+    @contextlib.contextmanager
+    def nvidia_smi(self, *rows: str):
+        """An nvidia-smi that answers for the chosen cards; yields the arguments of each call."""
+        calls: list[tuple[str, ...]] = []
+
+        def tool(_name: str, *args: str) -> mock.Mock:
+            calls.append(args)
+            only = args[args.index("-i") + 1].split(",") if "-i" in args else None
+            text = "\n".join(r for r in rows if only is None or r.split(",")[0].removeprefix("0000") in only)
+            return mock.Mock(output=lambda _deadline: text)
+
+        with (
+            mock.patch("orch.machine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(machine, "_tool", side_effect=tool),
+            mock.patch.object(machine, "drive_specs", return_value=([], True)),
+        ):
+            yield calls
+
+    BIG = "00000000:01:00.0, Example 200, 24576, 1000, 60, 5"
+    SMALL = "00000000:02:00.0, Example 50, 4096, 300, 40, 1"
+
     def test_a_sleeping_nvidia_card_is_not_queried(self) -> None:
-        def card(address: str, status: str, **files: str) -> None:
-            files = {"vendor": "0x10de", "class": "0x030000", "device": "0xabcd", "power/runtime_status": status, **files}
-            for name, text in files.items():
-                put(self.src.sys / "bus" / "pci" / "devices" / address / name, text + "\n")
-
-        def ask() -> tuple[list, list[dict]]:
-            answer = mock.Mock(output=lambda _d: "Example 200, 24576, 1000, 60, 5\n")
-            with (
-                mock.patch("orch.machine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-                mock.patch.object(machine, "_tool", return_value=answer) as tool,
-                mock.patch.object(machine, "drive_specs", return_value=([], True)),
-            ):
-                doc = take_reading(now=NOON).doc
-            return [call.args for call in tool.call_args_list], doc.get("gpus", [])
-
         put(self.src.share / "misc" / "pci.ids", "10de  Example\n\tabcd  Chip [Example 200]\n")
-        card("0000:01:00.0", "suspended")
-        card("0000:01:00.1", "active", **{"class": "0x040300"})  # the card's sound device does not count
-        self.assertEqual(ask(), ([], [{"name": "Chip [Example 200]"}]))
-        card("0000:02:00.0", "active")
-        [args], gpus = ask()
-        self.assertEqual(args[-2:], ("-i", "0000:02:00.0"))  # only the card that is awake
-        self.assertEqual([g.get("temperatureC") for g in gpus], [60.0, None])
-        card("0000:01:00.0", "active")
-        [args], gpus = ask()
-        self.assertNotIn("-i", args)
-        self.assertEqual(len(gpus), 1)
+        self.nvidia_card("0000:01:00.0", "suspended")
+        self.nvidia_card("0000:01:00.1", "active", **{"class": "0x040300"})  # the card's sound device does not count
+        with self.nvidia_smi(self.BIG, self.SMALL) as calls:
+            self.assertEqual(take_reading(now=NOON).doc["gpus"], [{"name": "Chip [Example 200]"}])
+            self.assertEqual(calls, [])
+            self.nvidia_card("0000:02:00.0", "active")
+            gpus = take_reading(now=NOON).doc["gpus"]
+            self.assertEqual(calls[-1][-2:], ("-i", "0000:02:00.0"))  # only the card that is awake
+            self.assertEqual([g.get("temperatureC") for g in gpus], [None, 40.0])
+            self.nvidia_card("0000:01:00.0", "active")
+            gpus = take_reading(now=NOON).doc["gpus"]
+            self.assertNotIn("-i", calls[-1])
+            self.assertEqual([g["temperatureC"] for g in gpus], [60.0, 40.0])
+
+    def test_a_card_keeps_its_name_and_the_history_its_card_through_sleep(self) -> None:
+        self.nvidia_card("0000:01:00.0", "active")
+        self.nvidia_card("0000:02:00.0", "active")
+        names = ["Example 200", "Example 50"]
+        with self.nvidia_smi(self.BIG, self.SMALL):
+            doc, _ = build_report(now=NOON)
+            self.assertEqual([g["name"] for g in doc["gpus"]], names)
+            self.assertEqual(doc["recent"][-1]["gpuTemperatureC"], 60.0)
+            self.nvidia_card("0000:01:00.0", "suspended")
+            for minute in (1, 2):
+                doc, _ = build_report(now=NOON + 60 * minute)
+                self.assertEqual([g["name"] for g in doc["gpus"]], names)
+                self.assertEqual(doc["gpus"][0], {"name": "Example 200"})  # asleep: a name, no values
+                self.assertFalse({"gpuTemperatureC", "vramUsedMb"} & doc["recent"][-1].keys())
+            self.assertEqual([g["name"] for g in current_reading(now=NOON + 150)["gpus"]], names)
+            self.nvidia_card("0000:01:00.0", "active")
+            doc, _ = build_report(now=NOON + 180)
+            self.assertEqual(doc["recent"][-1]["gpuTemperatureC"], 60.0)
+        with self.nvidia_smi():  # awake but silent
+            doc, _ = build_report(now=NOON + 240)
+        self.assertEqual(doc["gpus"], [{"name": name} for name in names])
+        self.assertNotIn("0000:01", json.dumps(doc))  # addresses stay here
+
+    def test_remembered_cards_are_bounded(self) -> None:
+        state = {"cards": {f"0000:{i:02x}:00.0": {"name": "Example"} for i in range(40)}}
+        machine._recall_cards(machine.Reading({}, {}, [], []), state)
+        self.assertEqual(len(state["cards"]), machine.KEPT_CARDS)
 
     def test_a_probe_that_cannot_be_killed_is_not_started_again_while_it_lives(self) -> None:
         self.write_proc()
@@ -257,6 +302,43 @@ class TestLinuxReading(MachineTestCase):
                 self.assertEqual(len(started) - before, 1)
                 end_all()
                 self.assertIn("freePct", take_reading(now=NOON).doc["drives"][0])  # gone, so asked again
+
+    def test_a_probe_left_behind_by_an_earlier_run_is_found(self) -> None:
+        self.write_proc()
+        self.one_drive()
+        # Another process takes the first reading and ends, as under systemd with KillMode=process.
+        script = (
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "from orch import machine\n"
+            "subprocess.Popen.kill = lambda self: None\n"
+            "machine._DRIVE_PROBE, machine.CHILD_LIMIT_SEC = sys.argv[1], 0.2\n"
+            "machine.build_report(src=machine.Sources('linux', *map(Path, sys.argv[2:])))\n"
+        )
+        roots = [str(p) for p in (self.src.proc, self.src.sys, self.src.share)]
+        subprocess.run(
+            [sys.executable, "-B", "-c", script, HANG, *roots],
+            cwd=Path(machine.__file__).resolve().parent.parent,
+            check=True,
+            timeout=20,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        kind = f"drive {self.data}"
+        pid = int(machine._stuck_record(kind).read_text().split()[0])
+        try:
+            with mock.patch("orch.machine.subprocess.Popen", side_effect=AssertionError("started twice")):
+                self.assertEqual(take_reading(now=NOON).unanswered, ["data"])
+        finally:
+            os.kill(pid, signal.SIGKILL)
+        give_up = time.monotonic() + 5
+        while machine._process_identity(pid) and time.monotonic() < give_up:
+            time.sleep(0.02)
+        self.assertIn("freePct", take_reading(now=NOON).doc["drives"][0])
+
+    def test_systemd_does_not_wait_for_a_probe_left_behind(self) -> None:
+        unit = Path(__file__).resolve().parent.parent / "systemd" / "orch-machine.service"
+        self.assertIn("KillMode=process", unit.read_text(encoding="utf-8").splitlines())
 
     def test_a_later_process_with_the_same_number_does_not_block_a_probe(self) -> None:
         record = machine._stuck_record("tool")
@@ -515,6 +597,21 @@ class TestState(MachineTestCase):
         self.assertEqual(len(doc["recent"]), 3)
         self.assertEqual(doc["recent"][-1]["at"], doc["at"])
 
+    def test_one_reading_from_a_clock_that_runs_behind_keeps_the_history(self) -> None:
+        self.write_proc()
+        for i in range(RECENT_LIMIT):
+            doc, _ = build_report(now=NOON + 60 * i)
+        times = [row["at"] for row in doc["recent"]]
+        behind, _ = build_report(now=NOON - 3600)
+        self.assertEqual([row["at"] for row in behind["recent"]], [behind["at"]])  # still ends with this reading
+        doc, _ = build_report(now=NOON + 60 * RECENT_LIMIT)
+        self.assertEqual([row["at"] for row in doc["recent"]], [*times[1:], doc["at"]])
+
+        build_report(now=NOON - 3600)
+        build_report(now=NOON - 3540)  # twice in a row: this clock is the right one
+        doc, _ = build_report(now=NOON + 60 * RECENT_LIMIT + 60)
+        self.assertEqual(len(doc["recent"]), 3)
+
     def test_first_command_on_a_fresh_install_keeps_the_store_private(self) -> None:
         self.write_proc()
         modes = {}
@@ -540,6 +637,7 @@ class TestState(MachineTestCase):
             "[]",
             json.dumps({"recent": 5, "written": []}),
             json.dumps({"recent": [1, {"at": 2}], "written": {"home": {"day": "x", "last": "1", "sectors": -1}}}),
+            json.dumps({"recent": [], "ahead": 3, "cards": {"x": 1, "0000:01:00.0": {"name": 5}}}),
             json.dumps({"recent": [{"at": "zzz"}], "written": {"home": {"last": 1, "total": 10**400, "starts": {}}}}),
             "[" * 200_000,
             " " * (machine.MAX_STATE_BYTES + 1),

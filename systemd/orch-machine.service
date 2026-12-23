@@ -17,4 +17,7 @@ StandardError=journal
 Nice=15
 IOSchedulingClass=idle
 TimeoutStartSec=15
+# A look at a dead drive can be impossible to kill. Do not wait for it: orch remembers it and
+# starts no other while it lives, and the next reading can run.
+KillMode=process
 NoNewPrivileges=true

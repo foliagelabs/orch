@@ -48,6 +48,7 @@ SEND_TIMEOUT_SEC = 2.0
 LOCK_WAIT_SEC = 1.0
 MAX_STATE_BYTES = 256 * 1024
 KEPT_DAY_STARTS = 8
+KEPT_CARDS = 16
 MIB = 1024**2
 GIB = 1024**3
 SECTOR_BYTES = 512  # /proc/diskstats always counts 512-byte sectors, whatever the device uses
@@ -57,7 +58,7 @@ _NVIDIA_VENDOR = "0x10de"
 _AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _RECENT_FIELDS = ("gpuTemperatureC", "vramUsedMb", "cpuPct", "memoryUsedMb")
 _DRIVE_FIELDS = ("name", "role", "freePct", "freeGb", "writtenTodayGb", "writeCapGb")
-_NVIDIA_QUERY = "--query-gpu=name,memory.total,memory.used,temperature.gpu,utilization.gpu"
+_NVIDIA_QUERY = "--query-gpu=pci.bus_id,name,memory.total,memory.used,temperature.gpu,utilization.gpu"
 _DARWIN_SYSCTLS = ("hw.memsize", "vm.loadavg", "kern.boottime")
 
 # Runs in a child process: a stat on a dead network mount or a failing disk can block forever.
@@ -276,6 +277,21 @@ def _linux_memory(src: Sources) -> dict[str, int]:
     return _known(usedMb=used, totalMb=whole)
 
 
+@dataclass(frozen=True)
+class _Card:
+    """One graphics card. Its address is kept on this machine and never sent."""
+
+    address: str | None
+    gpu: dict[str, Any]
+    answered: bool = True  # False: asleep or silent, so the name is only a guess from the PCI id
+
+
+def _pci_address(raw: str) -> str | None:
+    """``0000:01:00.0`` as /sys writes it; nvidia-smi writes ``00000000:01:00.0``, in upper case."""
+    match = re.fullmatch(r"([0-9a-f]{4,8}):([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])", raw.strip().lower())
+    return f"{int(match.group(1), 16):04x}:{match.group(2)}" if match else None
+
+
 def _asleep(device: Path) -> bool:
     """Whether the card is powered down. Asking it for anything more could wake it up."""
     return _text(device / "power" / "runtime_status") in ("suspended", "suspending")
@@ -317,8 +333,8 @@ def _amd_temperature(device: Path) -> float | None:
     return None
 
 
-def _amd_gpus(src: Sources) -> list[dict[str, Any]]:
-    gpus = []
+def _amd_cards(src: Sources) -> list[_Card]:
+    found = []
     cards = [p for p in (src.sys / "class" / "drm").glob("card*") if re.fullmatch(r"card\d+", p.name)]
     for card in sorted(cards, key=lambda p: int(p.name[4:])):
         device = card / "device"
@@ -328,59 +344,61 @@ def _amd_gpus(src: Sources) -> list[dict[str, Any]]:
         used, total = _used_of_total(
             None if asleep else _count(device / "mem_info_vram_used"), _count(device / "mem_info_vram_total")
         )
-        gpus.append(
-            _known(
-                name=_amd_name(device, src),
-                vramTotalMb=total,
-                vramUsedMb=used,
-                temperatureC=None if asleep else _amd_temperature(device),
-                busyPct=None if asleep else _percent(_count(device / "gpu_busy_percent")),
-            )
+        gpu = _known(
+            name=_amd_name(device, src),
+            vramTotalMb=total,
+            vramUsedMb=used,
+            temperatureC=None if asleep else _amd_temperature(device),
+            busyPct=None if asleep else _percent(_count(device / "gpu_busy_percent")),
         )
-    return gpus
+        found.append(_Card(_pci_address(device.resolve().name), gpu))
+    return found
 
 
-def _ask_nvidia(src: Sources) -> tuple[_Child | None, list[dict[str, Any]]]:
-    """(query for the cards that are awake, name-only entries for the cards that sleep).
+def _ask_nvidia(src: Sources) -> tuple[_Child | None, list[_Card]]:
+    """(query for the cards that are awake, every card in /sys by name only).
 
-    Naming cards by PCI address matters: with an index nvidia-smi may open every card.
+    Choosing cards by PCI address matters: with an index nvidia-smi may open every card.
     """
     if not shutil.which("nvidia-smi"):
         return None, []
-    awake, sleeping = [], []
+    present: list[_Card] = []
+    awake: list[str] = []
     for device in sorted((src.sys / "bus" / "pci" / "devices").glob("*")):
         if _text(device / "vendor") != _NVIDIA_VENDOR or not (_text(device / "class") or "").startswith("0x03"):
             continue  # 0x03 is the display class; the card's sound device is listed separately
-        if _asleep(device):
-            chip = (_text(device / "device") or "").removeprefix("0x").lower()
-            sleeping.append({"name": _pci_name(_NVIDIA_VENDOR, chip, src) or "NVIDIA GPU"})
-        else:
+        chip = (_text(device / "device") or "").removeprefix("0x").lower()
+        name = _pci_name(_NVIDIA_VENDOR, chip, src) or "NVIDIA GPU"
+        present.append(_Card(_pci_address(device.name), {"name": name}, answered=False))
+        if not _asleep(device):
             awake.append(device.name)
-    if sleeping and not awake:
-        return None, sleeping
-    only = ["-i", ",".join(awake)] if sleeping else []
-    return _tool("nvidia-smi", _NVIDIA_QUERY, "--format=csv,noheader,nounits", *only), sleeping
+    if present and not awake:
+        return None, present
+    only = ["-i", ",".join(awake)] if len(awake) < len(present) else []
+    return _tool("nvidia-smi", _NVIDIA_QUERY, "--format=csv,noheader,nounits", *only), present
 
 
-def _nvidia_gpus(text: str | None) -> list[dict[str, Any]]:
-    gpus = []
+def _nvidia_cards(text: str | None, present: list[_Card]) -> list[_Card]:
+    """Every card once, in a fixed order: with its values if it answered, else by name."""
+    answers = []
     for row in csv.reader((text or "").splitlines(), skipinitialspace=True):
-        if len(row) != 5:
+        if len(row) != 6:
             continue
-        total, used, temperature, busy = (_number(cell) for cell in row[1:])
+        total, used, temperature, busy = (_number(cell) for cell in row[2:])
         used_mb, total_mb = _used_of_total(
             used * MIB if used is not None else None, total * MIB if total is not None else None
         )
-        gpus.append(
-            _known(
-                name=row[0].strip()[:80] or "NVIDIA GPU",
-                vramTotalMb=total_mb,
-                vramUsedMb=used_mb,
-                temperatureC=_temperature(temperature),
-                busyPct=_percent(busy),
-            )
+        gpu = _known(
+            name=row[1].strip()[:80] or "NVIDIA GPU",
+            vramTotalMb=total_mb,
+            vramUsedMb=used_mb,
+            temperatureC=_temperature(temperature),
+            busyPct=_percent(busy),
         )
-    return gpus
+        answers.append(_Card(_pci_address(row[0]), gpu))
+    by_address = {card.address: card for card in answers}
+    listed = {card.address for card in present}
+    return [by_address.get(card.address, card) for card in present] + [c for c in answers if c.address not in listed]
 
 
 # --- macOS ---------------------------------------------------------------------------
@@ -531,6 +549,7 @@ class Reading:
     doc: dict[str, Any]
     devices: dict[str, tuple[str, str]]  # drive name -> (path, block device); never sent
     unanswered: list[str]  # drives that were asked and gave no reading
+    cards: list[_Card]  # one for each entry of doc["gpus"], in the same order
 
 
 def take_reading(src: Sources | None = None, *, now: float | None = None) -> Reading:
@@ -547,9 +566,8 @@ def take_reading(src: Sources | None = None, *, now: float | None = None) -> Rea
         for s in specs
         if s.free
     }
-    sleeping: list[dict[str, Any]] = []
     if os_name == "linux":
-        nvidia, sleeping = _ask_nvidia(src)
+        nvidia, present = _ask_nvidia(src)
         tools = {"nvidia": nvidia}
     else:
         tools = {
@@ -566,12 +584,12 @@ def take_reading(src: Sources | None = None, *, now: float | None = None) -> Rea
         "at": datetime.fromtimestamp(now, timezone.utc).strftime(_AT_FORMAT),
         "os": os_name,
     }
-    gpus: list[dict[str, Any]] = []
+    cards: list[_Card] = []
     if os_name == "linux":
         uptime = _number(((_text(src.proc / "uptime") or "").split() or [None])[0])
         load = _number(((_text(src.proc / "loadavg") or "").split() or [None])[0])
         memory = _linux_memory(src)
-        gpus = _amd_gpus(src) + _nvidia_gpus(answers["nvidia"]) + sleeping
+        cards = _amd_cards(src) + _nvidia_cards(answers["nvidia"], present)
         # Sampled last, once the child processes are gone, so a reading does not measure itself.
         before = _cpu_ticks(src)
         time.sleep(CPU_SAMPLE_SEC)
@@ -584,8 +602,8 @@ def take_reading(src: Sources | None = None, *, now: float | None = None) -> Rea
     doc.update(_known(uptimeSec=int(uptime) if uptime is not None else None, cpuPct=cpu, load1=load))
     if memory:
         doc["memory"] = memory
-    if gpus:
-        doc["gpus"] = gpus
+    if cards:
+        doc["gpus"] = [card.gpu for card in cards]
 
     if not configured:
         home, root = mounts["home"], mounts["root"]
@@ -594,7 +612,7 @@ def take_reading(src: Sources | None = None, *, now: float | None = None) -> Rea
     doc["drives"] = [_drive_document(spec, mounts.get(spec.name)) for spec in specs]
     devices = {s.name: (s.path, m.device) for s in specs if (m := mounts.get(s.name)) and m.device}
     unanswered = [s.name for s in specs if s.free and mounts.get(s.name) is None]
-    return Reading(doc, devices, unanswered)
+    return Reading(doc, devices, unanswered, cards)
 
 
 # --- state: recent readings and written-today counters ---------------------------------
@@ -659,6 +677,27 @@ def _clean_counter(item: Any) -> dict[str, Any] | None:
     return {**clean, "last": item["last"], "total": item["total"], "starts": kept}
 
 
+def _clean_rows(rows: Any) -> list[dict[str, Any]]:
+    clean = []
+    for item in rows if isinstance(rows, list) else ():
+        if isinstance(item, dict) and _is_time(item.get("at")):
+            values = {
+                k: item[k] for k in _RECENT_FIELDS if type(item.get(k)) in (int, float) and _number(item[k]) is not None
+            }
+            clean.append({"at": item["at"], **values})
+    return clean
+
+
+def _clean_cards(cards: Any) -> dict[str, dict[str, Any]]:
+    clean = {}
+    for address, item in cards.items() if isinstance(cards, dict) else ():
+        if _pci_address(address) == address and isinstance(item, dict):
+            name, size = item.get("name"), item.get("vramTotalMb")
+            if isinstance(name, str) and 0 < len(name) <= 80:
+                clean[address] = _known(name=name, vramTotalMb=size if _is_count(size) else None)
+    return clean
+
+
 def load_state() -> dict[str, Any]:
     """The kept state; anything damaged is dropped, never trusted."""
     path = state_path()
@@ -669,16 +708,14 @@ def load_state() -> dict[str, Any]:
     except (OSError, ValueError, RecursionError):  # RecursionError: nested too deeply to parse
         pass
     raw = raw if isinstance(raw, dict) else {}
-    recent = []
-    for item in raw["recent"] if isinstance(raw.get("recent"), list) else ():
-        if isinstance(item, dict) and _is_time(item.get("at")):
-            values = {
-                k: item[k] for k in _RECENT_FIELDS if type(item.get(k)) in (int, float) and _number(item[k]) is not None
-            }
-            recent.append({"at": item["at"], **values})
     counters = raw["written"] if isinstance(raw.get("written"), dict) else {}
     written = {name: clean for name, item in counters.items() if (clean := _clean_counter(item))}
-    return {"recent": recent, "written": written}
+    return {
+        "recent": _clean_rows(raw.get("recent")),
+        "ahead": _clean_rows(raw.get("ahead")),
+        "written": written,
+        "cards": _clean_cards(raw.get("cards")),
+    }
 
 
 def _save_state(state: dict[str, Any]) -> None:
@@ -747,9 +784,34 @@ def _count_written(reading: Reading, state: dict[str, Any], src: Sources, now: f
     state["written"] = written
 
 
-def _recent_entry(doc: dict[str, Any]) -> dict[str, Any]:
-    """The history row. With several graphics cards it follows the one with the most memory."""
-    gpu = max(doc.get("gpus") or [{}], key=lambda g: g.get("vramTotalMb", 0))
+def _recall_cards(reading: Reading, state: dict[str, Any]) -> None:
+    """Remember the cards that answered, and give the others the name they had when they did."""
+    known = state["cards"]
+    for card in reading.cards:
+        if card.address is None:
+            continue
+        before = known.pop(card.address, {})
+        if card.answered:
+            before = {**before, **{k: card.gpu[k] for k in ("name", "vramTotalMb") if k in card.gpu}}
+        elif before:
+            card.gpu["name"] = before["name"]
+        if before:
+            known[card.address] = before  # last, so cards that are long gone are the ones that go
+    state["cards"] = dict(list(known.items())[-KEPT_CARDS:])
+
+
+def _recent_entry(reading: Reading, known: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The history row. With several graphics cards it follows the one with the most memory.
+
+    A card that sleeps does not tell its size, so the remembered size counts as well: the row
+    then has no graphics values instead of those of a smaller card.
+    """
+
+    def size(card: _Card) -> int:
+        return card.gpu.get("vramTotalMb") or known.get(card.address or "", {}).get("vramTotalMb", 0)
+
+    doc = reading.doc
+    gpu = max(reading.cards, key=size).gpu if reading.cards else {}
     return {
         "at": doc["at"],
         **_known(
@@ -761,12 +823,27 @@ def _recent_entry(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _add_to_history(state: dict[str, Any], row: dict[str, Any]) -> None:
+    """Put ``row`` last in ``recent`` and set rows that lie in the future aside.
+
+    Either those rows or this one came from a wrong clock, and one reading cannot tell which.
+    Rows set aside come back once they are in the past; if the next reading still finds them
+    in the future they go, because they would push out every new row.
+    """
+    now = row["at"]
+    rows = {r["at"]: r for r in [*state["ahead"], *state["recent"]] if r["at"] < now}
+    state["ahead"] = [r for r in state["recent"] if r["at"] > now][-RECENT_LIMIT:]
+    state["recent"] = [*(rows[at] for at in sorted(rows)), row][-RECENT_LIMIT:]
+
+
 def current_reading(src: Sources | None = None, *, now: float | None = None) -> dict[str, Any]:
     """The reading `orch machine` prints: the document without its history and reporter."""
     src = src or SOURCES
     now = time.time() if now is None else now
     reading = take_reading(src, now=now)
-    _count_written(reading, load_state(), src, now, start=False)
+    state = load_state()
+    _count_written(reading, state, src, now, start=False)
+    _recall_cards(reading, state)
     return reading.doc
 
 
@@ -789,10 +866,8 @@ def build_report(
     def finish(*, stored: bool) -> dict[str, Any]:
         state = load_state()
         _count_written(reading, state, src, now, start=stored)
-        # Rows from the future come from a clock that was wrong; they would push out every new one.
-        rows = {row["at"]: row for row in state["recent"] if row["at"] <= reading.doc["at"]}
-        rows[reading.doc["at"]] = _recent_entry(reading.doc)
-        state["recent"] = [rows[at] for at in sorted(rows)][-RECENT_LIMIT:]
+        _recall_cards(reading, state)
+        _add_to_history(state, _recent_entry(reading, state["cards"]))
         return state
 
     warning = None
