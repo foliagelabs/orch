@@ -30,6 +30,12 @@ from .push import push_run_best_effort, push_usage_best_effort
 from .store import ACTIVE_STATUSES, Store, make_run_id, sanitize_id, utc_now
 from .workspace import build_gate_lock, prepare_workspace, resolve_repo_path
 
+# After a result in a resumed Claude Code session: how long to wait quietly for one more turn.
+RESULT_GRACE = 3.0
+# The same when that result only answered the CLI's own notification, so our message is still to come.
+MESSAGE_GRACE = 30.0
+UNANSWERED = "The follow-up was not answered; send it again."
+
 CGROUP_LIMITS = {
     "solo": ("4G", "8G"),
     "swarm": ("12G", "16G"),
@@ -37,11 +43,6 @@ CGROUP_LIMITS = {
 DEFAULT_LIMITS = ("8G", "12G")
 SWAP_MAX = "512M"
 SCOPE_PREFIX = "orch-"
-# After a result in a resumed Claude Code session: how long to wait quietly for one more turn.
-RESULT_GRACE = 3.0
-# The same when that result only answered the CLI's own notification, so our message is still to come.
-MESSAGE_GRACE = 30.0
-UNANSWERED = "The follow-up was not answered; send it again."
 
 
 def memory_limits(mode: str) -> tuple[str, str]:
