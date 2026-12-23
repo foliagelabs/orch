@@ -126,7 +126,7 @@ stateDiagram-v2
     [*] --> starting: dispatch
     starting --> running: supervisor launches the CLI
     running --> done: result received
-    running --> failed: error or non-zero exit
+    running --> failed: error, non-zero exit, or unanswered follow-up
     running --> deadline: timeout exceeded
     running --> cancelled: orch cancel
     done --> running: orch steer
@@ -179,6 +179,19 @@ orch board          # http://127.0.0.1:4410/agents
 own clone; review the result with `orch inspect <run-id>` and `git -C <workspace> log -p`, then push or
 merge the `orch/<run-id>` branch yourself.
 
+### Follow-ups
+
+`orch steer <run-id> "<message>"` sends one more message to the session of a finished run and waits for the
+answer. `--title "<new title>"` also gives the run a new title.
+
+- A follow-up is for finishing or fixing the same piece of work. A new piece of work deserves a new run with
+  its own title.
+- A run's background processes end with it. So a run should not end while its tests are still waiting: tell
+  the agent to wait for them.
+- A follow-up that gets no answer (no text, no tool call, no error) ends as `failed`. Send it again.
+- A follow-up reports to the webhook if the run was dispatched with `--push`, and otherwise if `auto_push`
+  is on now. A run dispatched over MCP with `push: false` stays silent.
+
 ## Drive everything from one window (MCP)
 
 Register `orch mcp` once in the CLI you use as your main window, then ask it in plain language to
@@ -205,7 +218,7 @@ status to your webhook from MCP-dispatched runs, add `ORCH_PUSH_DASHBOARD=1` to 
 | `orch_dispatch`  | Starts an isolated solo agent or native swarm (`repo`, `title`, `prompt`, optional `provider`, `mode`, `model`, `effort`, `max_subagents`, `timeout_sec`, `isolation`, `yolo`, `claude_teams`, `push`). |
 | `orch_status`    | Returns active and recent runs grouped by operator and host, or one run by `run_id`.          |
 | `orch_inspect`   | Returns a run's summary, subagents, git diffstat, and recent events.                          |
-| `orch_steer`     | Sends a follow-up turn to a finished run's session (blocks until the turn completes).         |
+| `orch_steer`     | Sends a follow-up turn to a finished run's session (blocks until the turn completes). Optional `title` renames the run. |
 | `orch_verify`    | Runs the workspace's `tools/gate.sh` under the local build lock.                              |
 | `orch_cancel`    | Stops an active run and its whole cgroup scope or process group.                              |
 
@@ -226,7 +239,7 @@ Run `orch <command> --help` for every flag.
 | `orch status [--json] [--limit N]` | Active and recent runs grouped by `@operator · host`. |
 | `orch watch [--interval SEC]` | Full-screen live terminal monitor. |
 | `orch inspect RUN_ID` | Run document, workspace diffstat, and events as JSON. |
-| `orch steer RUN_ID MESSAGE` | Resume a finished run's session with a follow-up prompt. |
+| `orch steer RUN_ID MESSAGE [--title TITLE]` | Resume a finished run's session with a [follow-up](#follow-ups) prompt, and optionally rename the run. |
 | `orch verify RUN_ID [--command CMD ...]` | Run `tools/gate.sh` (or a custom command) in the workspace under a `flock` build lock. |
 | `orch cancel RUN_ID` | Stop an active run (never signals finished runs). |
 | `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Skips active runs, uncommitted work, and unpushed commits unless `--force`. |
