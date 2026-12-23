@@ -301,8 +301,8 @@ class TestCancel(HostsTestCase):
                 (self.box_home() / "child.pid").unlink(missing_ok=True)
                 run = self.dispatch(provider="claude", prompt=prompt)
                 child = self.child_pid()
-                there = self.box_store().get_run(run["run_id"])
-                assert there is not None
+                # The agent writes child.pid before the supervisor has stored the agent's own pid.
+                there = self.wait_for(lambda: (r := self.box_store().get_run(run["run_id"])) and r["pid"] and r)
                 self.assertEqual(there["metrics"]["containment"], "orch-watch")
                 self.assertTrue(alive(child) and alive(there["pid"]))
                 res = hosts.cancel(self.store, run["run_id"])

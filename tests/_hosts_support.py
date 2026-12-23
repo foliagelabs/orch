@@ -95,11 +95,18 @@ class HostsTestCase(HermeticTestCase):
                     os.kill(int(lock.read_text() or 0), signal.SIGKILL)
                 except (ProcessLookupError, ValueError):
                     pass
-        procs = subprocess.run(ps_command("pid", "command", flags="-axww"), capture_output=True, text=True, check=False).stdout
-        for line in procs.splitlines():
-            pid, _, command = line.strip().partition(" ")
-            if str(self.base) in command and int(pid) != os.getpid():
-                RunTree("-", int(pid)).kill(grace=0)
+        # A process may start another one while the list is read, so look again until nothing is left.
+        for _ in range(20):
+            procs = subprocess.run(ps_command("pid", "command", flags="-axww"), capture_output=True, text=True, check=False).stdout
+            left = [
+                int(pid) for pid, _, command in (line.strip().partition(" ") for line in procs.splitlines())
+                if str(self.base) in command and int(pid) != os.getpid()
+            ]
+            if not left:
+                break
+            for pid in left:
+                RunTree("-", pid).kill(grace=0)
+            time.sleep(0.05)
 
     # -- the network ------------------------------------------------------------------------
 
