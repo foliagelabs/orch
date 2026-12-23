@@ -157,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_steer = sub.add_parser("steer", help="Send a follow-up prompt to a finished/paused run")
     p_steer.add_argument("run_id")
     p_steer.add_argument("message")
+    p_steer.add_argument("--title", help="Also give the run a new title")
 
     p_ver = sub.add_parser("verify", help="Run the workspace's tools/gate.sh under the local build lock")
     p_ver.add_argument("run_id")
@@ -365,7 +366,7 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "steer":
-        updated = steer_run(store, args.run_id, args.message)
+        updated = steer_run(store, args.run_id, args.message, title=args.title)
         print(json.dumps(store.to_dashboard_doc(updated), indent=2))
         return 0
 

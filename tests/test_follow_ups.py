@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,8 @@ from unittest import mock
 from _support import HermeticTestCase, make_temp_repo
 
 from orch import supervisor
+from orch.cli import main
+from orch.mcp_server import TOOLS, handle_request
 from orch.store import Store
 from orch.supervisor import cancel_run, dispatch_background, run_worker_from_spec, steer_run
 
@@ -327,6 +331,71 @@ class TestReporting(FollowUpCase):
         if "orch.supervisor" in argv:
             return subprocess.CompletedProcess(argv, 0)
         return self._real_run(argv, *args, **kwargs)
+
+
+class TestTitle(FollowUpCase):
+    def by_cli(self, run_id: str, *title: str) -> tuple[int, str]:
+        """(exit code, what was printed)."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), self.fake_cli(INIT, result("Done")):
+            code = main(["steer", run_id, "Fix the last test", *(f"--title={t}" for t in title)])
+        return code, out.getvalue()
+
+    def by_mcp(self, run_id: str, **title: Any) -> tuple[bool, str]:
+        """(isError, text of the reply)."""
+        arguments = {"run_id": run_id, "message": "Fix the last test", **title}
+        params = {"name": "orch_steer", "arguments": arguments}
+        with self.fake_cli(INIT, result("Done")):
+            reply = handle_request(self.store, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+        assert reply is not None
+        return reply["result"]["isError"], reply["result"]["content"][0]["text"]
+
+    def title_events(self, run_id: str) -> list[str]:
+        return [e["message"] for e in self.store.list_events(run_id) if e["kind"] == "title"]
+
+    def check_changed(self, run_id: str, doc: dict[str, Any]) -> None:
+        self.assertEqual((doc["title"], doc["status"]), ("Parser fuzzing", "done"))
+        run = self.store.get_run(run_id)
+        assert run is not None
+        self.assertEqual(run["title"], "Parser fuzzing")
+        self.assertEqual(self.title_events(run_id), ['Title changed from "Parser hardening" to "Parser fuzzing"'])
+
+    def check_untouched(self, run_id: str, summary: str) -> None:
+        run = self.store.get_run(run_id)
+        assert run is not None
+        self.assertEqual((run["title"], run["summary"]), ("Parser hardening", summary))
+        self.assertEqual(self.title_events(run_id), [])
+
+    def test_set(self) -> None:
+        code, printed = self.by_cli(self.finished_run(run_id="app-cli"), "  Parser fuzzing ")
+        self.assertEqual(code, 0)
+        self.check_changed("app-cli", json.loads(printed))
+        is_error, text = self.by_mcp(self.finished_run(run_id="app-mcp"), title="Parser fuzzing")
+        self.assertFalse(is_error)
+        self.check_changed("app-mcp", json.loads(text))
+
+    def test_an_empty_title_is_refused_before_anything_starts(self) -> None:
+        for number, title in enumerate(("", "  ")):
+            with self.subTest(title=title):
+                code, printed = self.by_cli(self.finished_run(run_id=f"app-cli-{number}"), title)
+                self.assertNotEqual(code, 0)
+                self.assertIn("title is empty", printed)
+                self.check_untouched(f"app-cli-{number}", "first answer")
+                is_error, text = self.by_mcp(self.finished_run(run_id=f"app-mcp-{number}"), title=title)
+                self.assertTrue(is_error)
+                self.assertIn("title is empty", text)
+                self.check_untouched(f"app-mcp-{number}", "first answer")
+
+    def test_without_a_title_nothing_changes(self) -> None:
+        self.assertEqual(self.by_cli(self.finished_run(run_id="app-cli"))[0], 0)
+        self.check_untouched("app-cli", "Done")
+        self.assertFalse(self.by_mcp(self.finished_run(run_id="app-mcp"))[0])
+        self.check_untouched("app-mcp", "Done")
+
+    def test_the_mcp_tool_offers_the_title(self) -> None:
+        schema = next(t for t in TOOLS if t["name"] == "orch_steer")["inputSchema"]
+        self.assertIn("title", schema["properties"])
+        self.assertNotIn("title", schema["required"])
 
 
 if __name__ == "__main__":

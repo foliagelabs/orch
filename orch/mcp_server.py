@@ -91,13 +91,17 @@ TOOLS = [
     },
     {
         "name": "orch_steer",
-        "description": "Send a follow-up steering turn to a completed/paused agent or swarm session.",
+        "description": (
+            "Send a follow-up steering turn to a completed/paused agent or swarm session, to finish or fix the same "
+            "piece of work. A new piece of work deserves a new run with its own title."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["run_id", "message"],
             "properties": {
                 "run_id": {"type": "string"},
                 "message": {"type": "string"},
+                "title": {"type": "string", "description": "Optional new title for the run"},
             },
         },
     },
@@ -175,7 +179,7 @@ def handle_tool(store: Store, name: str, args: dict[str, Any], default_dispatche
             "events": store.list_events(args["run_id"]),
         }
     if name == "orch_steer":
-        return store.to_dashboard_doc(steer_run(store, args["run_id"], args["message"]))
+        return store.to_dashboard_doc(steer_run(store, args["run_id"], args["message"], title=args.get("title")))
     if name == "orch_verify":
         return verify_run(store, args["run_id"])
     if name == "orch_cancel":

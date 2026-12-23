@@ -533,7 +533,18 @@ def cancel_run(store: Store, run_id: str) -> dict[str, Any]:
     return store.get_run(run_id) or {}
 
 
-def steer_run(store: Store, run_id: str, message: str) -> dict[str, Any]:
+def retitle_run(store: Store, run_id: str, title: str) -> None:
+    """Give a run a new title and record the change as an event."""
+    new = title.strip() if isinstance(title, str) else ""
+    if not new:
+        raise ValueError("The new title is empty")
+    old = (store.get_run(run_id) or {}).get("title", "")
+    if new != old:
+        store.update_run(run_id, title=new)
+        store.add_event(run_id, "title", f'Title changed from "{old}" to "{new}"', actor="orch")
+
+
+def steer_run(store: Store, run_id: str, message: str, *, title: str | None = None) -> dict[str, Any]:
     run = store.get_run(run_id)
     if not run:
         raise ValueError(f"Unknown run_id: {run_id}")
@@ -549,6 +560,8 @@ def steer_run(store: Store, run_id: str, message: str) -> dict[str, Any]:
     # value came from: true may have been a choice, so it stays.
     if not spec.get("auto_push_explicit", bool(spec.get("auto_push"))):
         spec["auto_push"] = setting_bool("auto_push")
+    if title is not None:
+        retitle_run(store, run_id, title)
     session_id = run.get("session_id") or ""
     return run_worker_from_spec(store, spec, session_id=session_id, prompt_override=message)
 
