@@ -39,7 +39,8 @@ for Claude Code, Codex, and Antigravity. Architecture and user docs live in [REA
 | `orch/config.py` | XDG paths, `config.json`, `ORCH_*` overrides |
 | `orch/webhook.py`, `orch/push.py` | optional status webhook client and pushers |
 | `orch/usage_sync.py`, `orch/projects.py`, `orch/usage_prices.py` | unified usage collection, project labels, list prices |
+| `orch/machine.py` | machine readings (`orch machine`, `orch report-machine`), history, written-today counters |
 | `orch/doctor.py`, `orch/prune.py` | `orch doctor` and `orch prune` |
 | `orch/mock_worker.py` | deterministic offline worker used by `--provider mock` |
 | `tests/` | offline test suite, including the open-source hygiene guard |
-| `systemd/` | user units for scheduled `orch sync-usage` |
+| `systemd/` | user units for scheduled `orch sync-usage` and `orch report-machine` |

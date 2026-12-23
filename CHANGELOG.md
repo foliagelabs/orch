@@ -6,6 +6,16 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- `orch machine` shows one reading of the computer it runs on: processor, load, memory, AMD and NVIDIA
+  graphics cards, and drives. `orch report-machine` keeps the last 15 readings and sends one document to the
+  status webhook (collection `machine-readings`). What cannot be read is left out, never sent as 0.
+- `drives` setting in `config.json` to choose the drives in a reading, with an optional daily write budget
+  and `"free": false` for a disk that should stay asleep.
+- `systemd/orch-machine.service` and `systemd/orch-machine.timer` for a reading every minute, a launchd
+  example in the README, and an `orch doctor` line that says whether readings can be taken.
+
 ## [0.1.0] - 2026-12-19
 
 First public release, licensed under the Apache License 2.0 (Apache-2.0).
