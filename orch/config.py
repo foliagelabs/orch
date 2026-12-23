@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 APP_NAME = "orch"
@@ -55,9 +56,110 @@ _STRING_KEYS = {
 # Keys that must never live in config.json (they belong in env vars or the status env file).
 _SECRET_KEYS = {"status_token", "token", "write_secret", "status_write_secret", "cf_access_client_secret"}
 
+# Other machines orch may use over ssh (``hosts`` in config.json); see orch/hosts.py.
+HOST_DEFAULTS: dict[str, Any] = {
+    "workspace_root": "",  # empty = <orch_home>/workspaces on that machine
+    "orch_home": "~/.local/share/orch",
+    "providers": ["claude", "codex", "agy"],
+    "max_runs": 2,
+    "nice": 10,
+    "min_free_memory": "2G",
+    "min_free_disk": "5G",
+    "memory_limits": {},
+    "path": [],
+    "note": "",
+    "enabled": True,
+}
+RESERVED_HOST_NAMES = ("auto", "local")
+_HOST_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}")
+# No colon, no space, no leading dash: a port or an IPv6 address belongs in ~/.ssh/config under an alias.
+_SSH_TARGET_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*(?:@[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
+_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?", re.IGNORECASE)
+
 
 class ConfigError(ValueError):
     """Raised when config.json exists but is unreadable or malformed (fail closed)."""
+
+
+def parse_size(value: Any) -> int | None:
+    """Bytes for ``"512M"``, ``"4G"`` or a plain number; None when it is not an absolute size."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if value >= 0 else None
+    match = _SIZE_RE.fullmatch(str(value or "").strip())
+    if not match:
+        return None
+    return int(float(match.group(1)) * 1024 ** " KMGT".index(match.group(2).upper() or " "))
+
+
+def _host_path_ok(raw: Any) -> bool:
+    return (
+        isinstance(raw, str)
+        and (raw.startswith("/") or raw.startswith("~/"))
+        and ".." not in raw.split("/")
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+    )
+
+
+def _memory_limits_ok(limits: Any) -> bool:
+    return isinstance(limits, dict) and all(
+        isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) and x for x in v) for v in limits.values()
+    )
+
+
+def validate_hosts(raw: Any) -> list[dict[str, Any]]:
+    """Checked host entries with defaults filled in; raises ValueError with a plain reason."""
+    if not isinstance(raw, list):
+        raise ValueError('"hosts" must be a list of objects')
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f'"hosts" entry {idx + 1} must be an object')
+        entry = {k: v for k, v in item.items() if not k.startswith("//")}
+        name = entry.get("name")
+        if not isinstance(name, str) or not _HOST_NAME_RE.fullmatch(name):
+            raise ValueError(f'"hosts" entry {idx + 1} needs a "name" of letters, digits, "-", "_" or "."')
+        where = f'host "{name}"'
+        if name.lower() in RESERVED_HOST_NAMES:
+            raise ValueError(f'{where}: this name is reserved (reserved: {", ".join(RESERVED_HOST_NAMES)})')
+        if name.lower() in seen:
+            raise ValueError(f"{where} is listed twice")
+        seen.add(name.lower())
+        unknown = sorted(set(entry) - set(HOST_DEFAULTS) - {"name", "ssh"})
+        if unknown:
+            raise ValueError(f'{where}: unknown key(s) {", ".join(unknown)}')
+        target = entry.get("ssh")
+        if not isinstance(target, str) or not _SSH_TARGET_RE.fullmatch(target):
+            raise ValueError(
+                f'{where}: "ssh" must be an ssh alias or user@host without spaces, colons or options '
+                "(put ports and IPv6 addresses in ~/.ssh/config)"
+            )
+        host = {**HOST_DEFAULTS, **{k: v for k, v in entry.items() if v is not None}}
+        if host["workspace_root"] and not _host_path_ok(host["workspace_root"]):
+            raise ValueError(f'{where}: "workspace_root" must be an absolute path or start with ~/')
+        if not _host_path_ok(host["orch_home"]):
+            raise ValueError(f'{where}: "orch_home" must be an absolute path or start with ~/')
+        if not isinstance(host["path"], list) or not all(_host_path_ok(p) and ":" not in p for p in host["path"]):
+            raise ValueError(f'{where}: "path" must be a list of directories (absolute or starting with ~/)')
+        provs = host["providers"]
+        if not isinstance(provs, list) or not all(p in ("claude", "codex", "agy", "mock") for p in provs):
+            raise ValueError(f'{where}: "providers" must be a list of claude, codex, agy')
+        for key, low, high in (("max_runs", 1, 64), ("nice", 0, 19)):
+            if type(host[key]) is not int or not low <= host[key] <= high:
+                raise ValueError(f'{where}: "{key}" must be a whole number from {low} to {high}')
+        for key in ("min_free_memory", "min_free_disk"):
+            if parse_size(host[key]) is None:
+                raise ValueError(f'{where}: "{key}" must be a size such as "4G" or "512M"')
+        if not _memory_limits_ok(host["memory_limits"]):
+            raise ValueError(f'{where}: "memory_limits" must look like {{"solo": ["4G", "8G"]}}')
+        if not isinstance(host["note"], str):
+            raise ValueError(f'{where}: "note" must be a string')
+        if not isinstance(host["enabled"], bool):
+            raise ValueError(f'{where}: "enabled" must be true or false')
+        out.append(host)
+    return out
 
 
 def _env_path(name: str) -> Path | None:
@@ -111,12 +213,13 @@ def _validate(cfg: dict[str, Any], path: Path) -> dict[str, Any]:
         ):
             raise bad(f'"{key}" must map strings to strings')
     limits = clean.get("memory_limits")
-    if limits is not None:
-        ok = isinstance(limits, dict) and all(
-            isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) and x for x in v) for v in limits.values()
-        )
-        if not ok:
-            raise bad('"memory_limits" must look like {"solo": ["4G", "8G"], "swarm": ["12G", "16G"]}')
+    if limits is not None and not _memory_limits_ok(limits):
+        raise bad('"memory_limits" must look like {"solo": ["4G", "8G"], "swarm": ["12G", "16G"]}')
+    if clean.get("hosts") is not None:
+        try:
+            clean["hosts"] = validate_hosts(clean["hosts"])
+        except ValueError as exc:
+            raise bad(str(exc)) from exc
     return clean
 
 
@@ -220,6 +323,20 @@ def starter_config(
         "//project_map": 'Optional path-prefix -> label overrides for usage rows, e.g. {"~/code/monorepo": "mono"}.',
         "project_map": {},
     }
+
+
+def set_host_enabled(name: str, enabled: bool) -> None:
+    """Change one host's ``enabled`` flag in config.json and leave everything else as it is."""
+    load_config()  # refuse to rewrite a file that is not valid
+    path = config_path()
+    raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    for item in raw.get("hosts") or []:
+        if item.get("name") == name:
+            item["enabled"] = enabled
+            # Follow a symlinked config (dotfiles repo) instead of replacing the link.
+            write_starter_config(path.resolve(), raw, force=True)
+            return
+    raise ValueError(f'No host "{name}" in {tilde(path)}')
 
 
 def write_starter_config(path: Path, cfg: dict[str, Any], *, force: bool = False) -> Path:

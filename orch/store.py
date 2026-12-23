@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import socket
 import sqlite3
+import time
 from typing import Any, Iterator
 
 from .config import data_dir, setting
@@ -72,6 +73,36 @@ CREATE INDEX IF NOT EXISTS idx_runs_group ON runs(operator, host, started_at DES
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id DESC);
 """
 
+# Runs on other machines (orch/hosts.py). New tables only: supervisors started by an older orch
+# keep using the same database, so ``runs`` and ``events`` must keep the shape they know.
+REMOTE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS remote_runs (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    host_name TEXT NOT NULL,
+    remote_workspace TEXT NOT NULL DEFAULT '',
+    base_sha TEXT NOT NULL DEFAULT '',
+    mirror TEXT NOT NULL DEFAULT '',
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    auto_push INTEGER NOT NULL DEFAULT 0,
+    events_cursor INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    pulled_at TEXT NOT NULL DEFAULT '',
+    pulled_json TEXT NOT NULL DEFAULT '{}',
+    pull_error TEXT NOT NULL DEFAULT '',
+    pull_attempts INTEGER NOT NULL DEFAULT 0,
+    pruned_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_remote_runs_host ON remote_runs(host_name);
+
+CREATE TABLE IF NOT EXISTS host_state (
+    name TEXT PRIMARY KEY,
+    last_try TEXT NOT NULL DEFAULT '',
+    last_contact TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    info_json TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -129,6 +160,17 @@ class Store:
         self.root = (root or default_home()).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.root / "state.db"
+        for attempt in range(50):
+            try:
+                self._create_schema()
+                break
+            except sqlite3.OperationalError as exc:
+                # Two processes that create the database at once: sqlite does not wait for the switch to WAL.
+                if "locked" not in str(exc) or attempt == 49:
+                    raise
+                time.sleep(0.1)
+
+    def _create_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA)
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
@@ -139,6 +181,9 @@ class Store:
             ev_cols = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
             if "target" not in ev_cols:
                 conn.execute("ALTER TABLE events ADD COLUMN target TEXT NOT NULL DEFAULT ''")
+            tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if not {"remote_runs", "host_state"} <= tables:
+                conn.executescript(REMOTE_SCHEMA)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -300,7 +345,8 @@ class Store:
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        return self._decode(row)
+            remote = self._remote_rows(conn, run_id) if row is not None else {}
+        return self._attach_remote(self._decode(row), remote)
 
     def list_runs(
         self,
@@ -332,7 +378,110 @@ class Store:
                 f"SELECT * FROM runs {clause} ORDER BY started_at DESC LIMIT ?",
                 args,
             ).fetchall()
-        return [item for r in rows if (item := self._decode(r)) is not None]
+            remote = self._remote_rows(conn)
+        return [item for r in rows if (item := self._attach_remote(self._decode(r), remote)) is not None]
+
+    # -- runs on other machines ------------------------------------------------------------
+
+    @staticmethod
+    def _remote_rows(conn: sqlite3.Connection, run_id: str | None = None) -> dict[str, dict[str, Any]]:
+        query = (
+            "SELECT r.*, h.last_try, h.last_contact, h.error AS host_error FROM remote_runs r "
+            "LEFT JOIN host_state h ON h.name = r.host_name"
+        )
+        rows = conn.execute(f"{query} WHERE r.run_id = ?", (run_id,)) if run_id else conn.execute(query)
+        return {row["run_id"]: dict(row) for row in rows}
+
+    @staticmethod
+    def _attach_remote(run: dict[str, Any] | None, remote: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        info = remote.get(run["run_id"]) if run else None
+        if run is None or info is None:
+            return run
+        info["pulled"] = json.loads(info.pop("pulled_json") or "{}")
+        run["remote"] = info
+        # The host itself decides whether a supervisor is gone; a silent network never does.
+        run["stale"] = False
+        return run
+
+    def add_remote_run(self, run_id: str, **fields: Any) -> None:
+        cols = ["run_id", *fields]
+        with self._connect() as conn:
+            conn.execute(
+                f"INSERT INTO remote_runs ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                (run_id, *fields.values()),
+            )
+
+    def update_remote_run(self, run_id: str, **fields: Any) -> None:
+        if "pulled" in fields:
+            fields["pulled_json"] = json.dumps(fields.pop("pulled"), sort_keys=True)
+        sets = ", ".join(f"{key} = ?" for key in fields)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE remote_runs SET {sets} WHERE run_id = ?", (*fields.values(), run_id))
+
+    def delete_run(self, run_id: str) -> None:
+        """Forget a run that never started (its host refused it)."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+
+    def list_remote_runs(self, host_name: str | None = None) -> list[dict[str, Any]]:
+        """Every run that lives on another machine, newest first (no limit: pulls must not be missed)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT runs.* FROM runs JOIN remote_runs r ON r.run_id = runs.run_id "
+                "WHERE ? IS NULL OR r.host_name = ? ORDER BY runs.started_at DESC",
+                (host_name, host_name),
+            ).fetchall()
+            remote = self._remote_rows(conn)
+        return [item for r in rows if (item := self._attach_remote(self._decode(r), remote)) is not None]
+
+    def merge_remote(self, run_id: str, fields: dict[str, Any], events: list[dict[str, Any]], cursor: int) -> None:
+        """Apply a host's view of one run. Atomic, so two processes that sync at once never double events."""
+        json_cols = {"subagents", "metrics", "gate", "drill_in"}
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT events_cursor FROM remote_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None or cursor < row["events_cursor"]:
+                return  # an older reply that arrived late
+            for ev in events:
+                if int(ev["id"]) > row["events_cursor"]:
+                    conn.execute(
+                        "INSERT INTO events (run_id, at, kind, actor, target, message) VALUES (?, ?, ?, ?, ?, ?)",
+                        (run_id, ev["at"], ev["kind"], ev["actor"][:80], ev["target"][:80], ev["message"][:600]),
+                    )
+            conn.execute(
+                "UPDATE remote_runs SET events_cursor = ?, confirmed = 1 WHERE run_id = ?", (cursor, run_id)
+            )
+            cols = [f"{key}_json" if key in json_cols else key for key in fields]
+            vals = [json.dumps(v, sort_keys=True) if k in json_cols else v for k, v in fields.items()]
+            conn.execute(
+                f"UPDATE runs SET {', '.join(f'{c} = ?' for c in cols)}, updated_at = ? WHERE run_id = ?",
+                (*vals, utc_now(), run_id),
+            )
+
+    def note_host(self, name: str, *, error: str = "", info: dict[str, Any] | None = None) -> None:
+        """Record one attempt to reach a host; ``last_contact`` moves only when it answered."""
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute("INSERT OR IGNORE INTO host_state (name) VALUES (?)", (name,))
+            conn.execute("UPDATE host_state SET last_try = ?, error = ? WHERE name = ?", (now, error, name))
+            if not error:
+                conn.execute("UPDATE host_state SET last_contact = ? WHERE name = ?", (now, name))
+            if info is not None:
+                conn.execute("UPDATE host_state SET info_json = ? WHERE name = ?", (json.dumps(info), name))
+
+    def host_states(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM host_state").fetchall()
+        return {r["name"]: {**dict(r), "info": json.loads(r["info_json"] or "{}")} for r in rows}
+
+    def events_after(self, run_id: str, cursor: int, limit: int = 500) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, at, kind, actor, target, message FROM events WHERE run_id = ? AND id > ? "
+                "ORDER BY id LIMIT ?",
+                (run_id, cursor, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_events(self, run_id: str, limit: int = 80) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -356,6 +505,7 @@ class Store:
             }
             for ev in raw_events
         ]
+        machine = {"machine": self._machine_doc(run["remote"])} if run.get("remote") else {}
         return {
             "id": run["doc_id"],
             "runId": run["run_id"],
@@ -385,6 +535,22 @@ class Store:
             "heartbeatAt": run["heartbeat_at"],
             "endedAt": run["ended_at"] or None,
             "updatedAt": run["updated_at"],
+            **machine,
+        }
+
+    @staticmethod
+    def _machine_doc(remote: dict[str, Any]) -> dict[str, Any]:
+        """Where a run lives. Only the configured name: never an address, user name or path."""
+        tried = bool(remote.get("last_try"))
+        return {
+            "name": remote["host_name"],
+            "reachable": not remote.get("host_error") if tried else None,
+            "lastContact": remote.get("last_contact") or None,
+            **({"error": remote["host_error"]} if remote.get("host_error") else {}),
+            "confirmed": bool(remote["confirmed"]),
+            "pulled": bool(remote["pulled_at"]),
+            **({"pullError": remote["pull_error"]} if remote["pull_error"] else {}),
+            **({"cancelRequested": True} if remote["cancel_requested"] else {}),
         }
 
     def grouped_snapshot(self, limit: int = 100) -> dict[str, Any]:
@@ -408,6 +574,11 @@ class Store:
                     "activeCount": 0,
                     "swarmCount": 0,
                     "runs": [],
+                    **(
+                        {"machine": {k: v for k, v in doc["machine"].items() if k in ("name", "reachable", "lastContact", "error")}}
+                        if doc.get("machine")
+                        else {}
+                    ),
                 },
             )
             if doc["status"] in ("starting", "running"):

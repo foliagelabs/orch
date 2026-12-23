@@ -6,6 +6,20 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Other machines (`hosts` in `config.json`): run work over ssh and bring the branch back. New commands
+  `orch hosts`, `orch pull`, and `orch exec`; `--host` on `dispatch` and `verify`; `cancel`, `steer`,
+  `status`, `open`, and `prune` work with remote runs.
+- MCP tools `orch_hosts` and `orch_pull`, and a `host` argument on `orch_dispatch` and `orch_verify`, offered
+  only when hosts are configured.
+- An optional `machine` object on run documents for runs on another machine.
+
+### Fixed
+
+- A run cancelled before its agent was launched is no longer launched.
+- Two processes that create the database at the same moment no longer fail with "database is locked".
+
 ## [0.1.0] - 2026-12-19
 
 First public release, licensed under the Apache License 2.0 (Apache-2.0).

@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import json
-from pathlib import Path
 import sys
 from typing import Any
 
-from . import __version__
+from . import __version__, hosts
 from .clients import PROVIDERS, REAL_PROVIDERS, preflight
+from .config import parse_size
 from .store import Store
-from .supervisor import cancel_run, dispatch_background, steer_run, verify_run
-from .workspace import inspect_workspace
 
 SERVER_NAME = "orch"
 FALLBACK_PROTOCOL_VERSION = "2024-11-05"
@@ -120,7 +119,56 @@ TOOLS = [
         },
     },
 ]
-_TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
+# Offered only when other machines are configured, so that nobody else pays for the extra text.
+HOST_TOOLS = [
+    {
+        "name": "orch_hosts",
+        "description": (
+            "List the other machines orch may use: reachability, provider logins (zero tokens), free memory and disk, "
+            "load, and runs there."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "orch_pull",
+        "description": (
+            "Fetch a finished remote run's branch into the usual local workspace (happens by itself when a run ends). "
+            "`files` also copies git-ignored results."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["run_id"],
+            "properties": {
+                "run_id": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Paths inside the workspace"},
+                "max_size": {"type": "string", "default": hosts.DEFAULT_FILES_LIMIT},
+            },
+        },
+    },
+]
+_TOOLS_BY_NAME = {t["name"]: t for t in [*TOOLS, *HOST_TOOLS]}
+
+
+def list_tools() -> list[dict[str, Any]]:
+    """The tools this machine can offer: more of them when hosts are configured."""
+    try:
+        names = [h.name for h in hosts.configured_hosts() if h.enabled]
+    except ValueError:
+        names = []  # a broken config.json is reported by the tool that needs it
+    if not names:
+        return TOOLS
+    tools = copy.deepcopy(TOOLS)
+    for tool in tools:
+        props = tool["inputSchema"]["properties"]
+        if tool["name"] == "orch_dispatch":
+            props["host"] = {
+                "type": "string",
+                "enum": ["local", "auto", *names],
+                "description": "Where to run (default: this machine). GPU and browser work belongs on this machine.",
+            }
+        elif tool["name"] == "orch_verify":
+            props["host"] = {"type": "string", "enum": names, "description": "Run the check on this machine instead"}
+    return tools + HOST_TOOLS
 
 
 def _check_required(name: str, args: dict[str, Any]) -> None:
@@ -139,8 +187,9 @@ def handle_tool(store: Store, name: str, args: dict[str, Any], default_dispatche
         return preflight(prov) if prov else [preflight(p) for p in REAL_PROVIDERS]
     if name == "orch_dispatch":
         auto_push = args.get("push")
-        return dispatch_background(
+        run, remarks = hosts.dispatch(
             store,
+            host=args.get("host") or None,
             repo=args["repo"],
             provider=args.get("provider"),
             title=args["title"],
@@ -157,7 +206,18 @@ def handle_tool(store: Store, name: str, args: dict[str, Any], default_dispatche
             simulate_provider=args.get("simulate_provider"),
             auto_push=bool(auto_push) if auto_push is not None else None,
         )
+        return {**run, "remarks": remarks} if remarks else run
+    if name == "orch_hosts":
+        return hosts.overview(store)
+    if name == "orch_pull":
+        limit = parse_size(args.get("max_size") or hosts.DEFAULT_FILES_LIMIT)
+        if limit is None:
+            raise ValueError("max_size must be a size such as 200M or 2G")
+        result = hosts.pull(store, args["run_id"])
+        paths = [str(p) for p in args.get("files") or []]
+        return {**result, "files": hosts.pull_files(store, args["run_id"], paths, limit) if paths else {}}
     if name == "orch_status":
+        hosts.refresh(store, wait=1.5)
         run_id = args.get("run_id")
         if run_id:
             run = store.get_run(run_id)
@@ -166,20 +226,13 @@ def handle_tool(store: Store, name: str, args: dict[str, Any], default_dispatche
             return store.to_dashboard_doc(run)
         return store.grouped_snapshot(limit=int(args.get("limit", 50)))
     if name == "orch_inspect":
-        run = store.get_run(args["run_id"])
-        if not run:
-            raise ValueError(f"Unknown run_id: {args['run_id']}")
-        return {
-            "run": store.to_dashboard_doc(run),
-            "workspace": inspect_workspace(Path(run["workspace_path"])),
-            "events": store.list_events(args["run_id"]),
-        }
+        return hosts.inspect(store, args["run_id"])
     if name == "orch_steer":
-        return store.to_dashboard_doc(steer_run(store, args["run_id"], args["message"]))
+        return store.to_dashboard_doc(hosts.steer(store, args["run_id"], args["message"]))
     if name == "orch_verify":
-        return verify_run(store, args["run_id"])
+        return hosts.verify(store, args["run_id"], host=args.get("host") or None)
     if name == "orch_cancel":
-        return store.to_dashboard_doc(cancel_run(store, args["run_id"]))
+        return store.to_dashboard_doc(hosts.cancel(store, args["run_id"]))
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -223,7 +276,7 @@ def handle_request(store: Store, req: Any, state: dict[str, str] | None = None) 
             },
         )
     if method == "tools/list":
-        return _result(req_id, {"tools": TOOLS})
+        return _result(req_id, {"tools": list_tools()})
     if method == "resources/list":
         return _result(req_id, {"resources": []})
     if method == "resources/templates/list":

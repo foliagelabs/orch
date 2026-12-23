@@ -78,6 +78,12 @@ def _config_checks() -> list[dict[str, str]]:
         out.append(_check("config", OK, tilde(path)))
     else:
         out.append(_check("config", INFO, f"{tilde(path)} not found (optional; run `orch init`)"))
+    others = load_config().get("hosts") or []
+    if others:
+        used = sum(1 for h in others if h["enabled"])
+        ssh = shutil.which("ssh")
+        detail = f"{len(others)} configured, {used} enabled (`orch hosts` asks them)"
+        out.append(_check("hosts", OK if ssh else FAIL, detail if ssh else "configured, but ssh was not found on PATH"))
     root = workspace_root()
     status = OK if root.is_dir() else WARN
     out.append(_check("workspace", status, f"{tilde(root)}" + ("" if root.is_dir() else " does not exist")))

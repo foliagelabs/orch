@@ -53,8 +53,8 @@ def build_usage_payload(
     machine_override = setting("machine", None, home=home)
 
     for run in runs:
-        if run["status"] in ("starting", "running"):
-            continue
+        if run["status"] in ("starting", "running") or run.get("remote"):
+            continue  # a run on another machine used that machine's login, not this one's
         prov_raw = run["provider"]
         if prov_raw not in PROVIDER_TO_USAGE:
             continue

@@ -10,8 +10,8 @@ import json
 from typing import Any
 from urllib.parse import urlparse
 
-from . import __version__
-from .config import board_title
+from . import __version__, hosts
+from .config import ConfigError, board_title
 from .store import Store
 
 _TITLE_TOKEN = "__ORCH_BOARD_TITLE__"
@@ -168,6 +168,7 @@ function render() {
             <span>@${esc(g.operator)}</span>
             <span class="host">${esc(g.host)}</span>
             ${isLocal ? '<span class="you">this machine</span>' : ''}
+            ${machineNote(g.machine)}
           </div>
           <div class="meta">${g.activeCount} active · ${g.runs.length} shown</div>
         </div>
@@ -182,6 +183,24 @@ function render() {
       showToast(`Copied: ${cmd}`);
     });
   });
+}
+function ago(iso) {
+  if (!iso) return 'never';
+  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  return s >= 86400 ? `${Math.floor(s / 86400)}d ago` : s >= 3600 ? `${Math.floor(s / 3600)}h ago` : s >= 60 ? `${Math.floor(s / 60)}m ago` : `${s}s ago`;
+}
+function machineNote(m) {
+  if (!m) return '';
+  return m.reachable === false
+    ? `<span class="pill failed" title="${esc(m.error)}">unreachable · last contact ${ago(m.lastContact)}</span>`
+    : `<span class="pill solo">last contact ${ago(m.lastContact)}</span>`;
+}
+function machinePill(r) {
+  const m = r.machine;
+  if (!m) return '';
+  const active = r.status === 'running' || r.status === 'starting';
+  const text = active ? (m.reachable === false ? 'last known state' : m.confirmed ? '' : 'not confirmed yet') : (m.pulled ? 'pulled' : 'not pulled yet');
+  return `<span class="pill solo" title="${esc(m.pullError || m.error || '')}">on ${esc(m.name)}${text ? ` · ${text}` : ''}</span>`;
 }
 function renderSubagents(subs) {
   if (!subs.length) return '';
@@ -219,6 +238,7 @@ function renderCard(r, isLocal) {
           <span class="pill ${esc(r.mode)}">${esc(r.mode)}${subs.length ? ` · ${subs.length}` : ''}</span>
           <span class="pill ${esc(r.status)}">${esc(r.status)}</span>
           ${gate}
+          ${machinePill(r)}
         </div>
       </div>
       <div class="meta">
@@ -333,6 +353,10 @@ def make_handler(store: Store, *, title: str | None = None, loopback_only: bool 
                 self._send(HTTPStatus.OK, page, "text/html; charset=utf-8")
                 return
             if path == "/api/agents":
+                try:
+                    hosts.refresh(store)  # starts missing followers; never waits for a network
+                except (ConfigError, OSError):
+                    pass
                 payload = json.dumps(store.grouped_snapshot(), indent=2).encode("utf-8")
                 self._send(HTTPStatus.OK, payload, "application/json; charset=utf-8")
                 return
