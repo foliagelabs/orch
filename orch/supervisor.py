@@ -9,10 +9,15 @@ Containment model:
 * Everywhere else (macOS, containers, WSL without systemd, CI): agents run in their own
   process group / session (``start_new_session=True``). Cancel and timeouts still kill
   the whole tree, but there are no memory caps.
+* Runs that another machine sent here (``hosted`` in the spec, see orch/host_agent.py) also get
+  a lower CPU priority, and without a cgroup orch itself watches the tree and its memory.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
+import getpass
 import json
 import os
 from pathlib import Path
@@ -22,10 +27,11 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from .clients import EventTracker, build_command, classify_error, drill_in_info, resolve_provider, resolve_selection
-from .config import load_config, setting_bool
+from .config import load_config, parse_size, setting_bool
+from .proctree import RunTree, started_at
 from .push import push_run_best_effort, push_usage_best_effort
 from .store import ACTIVE_STATUSES, Store, make_run_id, sanitize_id, utc_now
 from .workspace import build_gate_lock, prepare_workspace, resolve_repo_path
@@ -37,11 +43,12 @@ CGROUP_LIMITS = {
 DEFAULT_LIMITS = ("8G", "12G")
 SWAP_MAX = "512M"
 SCOPE_PREFIX = "orch-"
+WATCH_SECONDS = 2.0
 
 
-def memory_limits(mode: str) -> tuple[str, str]:
+def memory_limits(mode: str, override: dict[str, Any] | None = None) -> tuple[str, str]:
     """(MemoryHigh, MemoryMax) for a mode; overridable via config ``memory_limits``."""
-    configured = (load_config().get("memory_limits") or {}).get(mode)
+    configured = (override or {}).get(mode) or (load_config().get("memory_limits") or {}).get(mode)
     if configured:
         return str(configured[0]), str(configured[1])
     return CGROUP_LIMITS.get(mode, DEFAULT_LIMITS)
@@ -69,12 +76,46 @@ def probe_systemd_scope() -> tuple[str | None, str]:
     return systemd_run, "systemd-run --user --scope (cgroup v2 memory caps)"
 
 
-def _systemd_prefix(scope_unit: str, mode: str) -> tuple[list[str], dict[str, str]]:
+def linger_enabled() -> bool:
+    """Does the systemd user manager outlive the login? Without it an ssh logout ends every user scope."""
+    try:
+        user = getpass.getuser()
+    except (OSError, KeyError):
+        return False
+    return Path("/var/lib/systemd/linger", user).exists()
+
+
+def _hosted_prefix(scope_unit: str, mode: str, hosted: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+    """Containment for a run that arrived over ssh: a scope that survives the logout, or orch's own watch."""
+    nice = int(hosted.get("nice") or 0)
+    low = ["nice", "-n", str(nice)] if nice else []
+    high, maximum = memory_limits(mode, hosted.get("memory_limits"))
+    if linger_enabled():
+        prefix, meta = _systemd_prefix(scope_unit, mode, hosted.get("memory_limits"))
+        if prefix:
+            weight = f"--property=CPUWeight={max(1, 100 - 5 * nice)}"
+            return [*prefix[:-1], weight, "--", *low], {**meta, "nice": str(nice)}
+        note = meta["containmentNote"]
+    elif probe_systemd_scope()[0]:
+        note = "linger is off for this user, so a systemd scope would end with the ssh login"
+    else:
+        note = "no systemd user session"
+    return low, {
+        "containment": "orch-watch",
+        "containmentNote": f"{note}; orch watches the process tree and its memory",
+        "memMax": maximum,
+        "nice": str(nice),
+    }
+
+
+def _systemd_prefix(
+    scope_unit: str, mode: str, limits: dict[str, Any] | None = None
+) -> tuple[list[str], dict[str, str]]:
     """argv prefix + metrics for containment; falls back to plain process groups gracefully."""
     systemd_run, detail = probe_systemd_scope()
     if not systemd_run:
         return [], {"containment": "process-group", "containmentNote": detail}
-    high, maximum = memory_limits(mode)
+    high, maximum = memory_limits(mode, limits)
     meta = {"containment": "cgroup", "memHigh": high, "memMax": maximum, "memSwapMax": SWAP_MAX}
     return (
         [
@@ -115,6 +156,48 @@ def _kill_run(pid: int | None, pgid: int | None, scope_unit: str) -> None:
             pass
 
 
+def dispatcher_label(dispatched_by: str | None) -> str:
+    """Who asked for a run: an explicit label, or the CLI whose session we are in."""
+    dispatcher = (dispatched_by or os.environ.get("ORCH_DISPATCHED_BY") or "").strip()
+    if dispatcher:
+        return dispatcher
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "Antigravity"
+    if os.environ.get("CLAUDECODE"):
+        return "Claude Code"
+    if os.environ.get("CODEX_THREAD_ID"):
+        return "Codex"
+    return "CLI"
+
+
+def spawn_detached(argv: list[str], log_path: Path, env: dict[str, str], cwd: Path | None = None) -> None:
+    """Start a process that outlives us. A one-shot launcher keeps the parent free of zombies."""
+    launcher = (
+        "import subprocess, sys; "
+        "subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, "
+        "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)"
+    )
+    with log_path.open("ab") as log_file:
+        subprocess.run(
+            [sys.executable, "-c", launcher, *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=log_file,
+            env=env,
+            cwd=cwd,
+            check=True,
+        )
+
+
+def orch_env(store: Store) -> dict[str, str]:
+    """Environment for a detached orch process: same store, this very code."""
+    env = os.environ.copy()
+    env["ORCH_HOME"] = str(store.root)
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = f"{pkg_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_root
+    return env
+
+
 def dispatch_background(
     store: Store,
     *,
@@ -152,16 +235,7 @@ def dispatch_background(
         run_id=run_id,
         base_ref=base_ref,
     )
-    dispatcher = (dispatched_by or os.environ.get("ORCH_DISPATCHED_BY") or "").strip()
-    if not dispatcher:
-        if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
-            dispatcher = "Antigravity"
-        elif os.environ.get("CLAUDECODE"):
-            dispatcher = "Claude Code"
-        elif os.environ.get("CODEX_THREAD_ID"):
-            dispatcher = "Codex"
-        else:
-            dispatcher = "CLI"
+    dispatcher = dispatcher_label(dispatched_by)
 
     run = store.create_run(
         run_id=run_id,
@@ -207,37 +281,8 @@ def dispatch_background(
     spec_path = spec_dir / "spec.json"
     spec_path.write_text(json.dumps(spec, indent=2) + "\n")
 
-    log_path = spec_dir / "supervisor.log"
-    env = os.environ.copy()
-    env["ORCH_HOME"] = str(store.root)
-    pkg_root = str(Path(__file__).resolve().parent.parent)
-    env["PYTHONPATH"] = f"{pkg_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_root
-
-    with log_path.open("ab") as log_file:
-        # Detach via a one-shot launcher so the parent never leaks a zombie or ResourceWarning.
-        launcher = (
-            "import subprocess, sys; "
-            "subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, "
-            "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)"
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                launcher,
-                sys.executable,
-                "-u",
-                "-m",
-                "orch.supervisor",
-                "--run-spec",
-                str(spec_path),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=log_file,
-            env=env,
-            check=True,
-        )
+    argv = [sys.executable, "-u", "-m", "orch.supervisor", "--run-spec", str(spec_path)]
+    spawn_detached(argv, spec_dir / "supervisor.log", orch_env(store))
     return run
 
 
@@ -250,6 +295,9 @@ def run_worker_from_spec(
 ) -> dict[str, Any]:
     """Execute one supervised agent/swarm turn and update SQLite live."""
     run_id = spec["run_id"]
+    before = store.get_run(run_id) or {}
+    if before.get("status") == "cancelled" and (prompt_override is None or spec.get("hosted")):
+        return before  # cancelled before the agent was launched: do not launch it
     provider = spec["provider"]
     display_provider = spec.get("display_provider") or provider
     mode = spec["mode"]
@@ -273,7 +321,13 @@ def run_worker_from_spec(
     )
 
     scope_unit = f"{SCOPE_PREFIX}{sanitize_id(run_id)[:40]}"
-    prefix, mem_meta = _systemd_prefix(scope_unit, mode)
+    hosted = spec.get("hosted")
+    if hosted:
+        scope_unit = f"{SCOPE_PREFIX}{sanitize_id(run_id)}"  # 40 characters cut off what makes the id unique
+        prefix, mem_meta = _hosted_prefix(scope_unit, mode, hosted)
+    else:
+        prefix, mem_meta = _systemd_prefix(scope_unit, mode)
+    watched = mem_meta["containment"] == "orch-watch"
     full_argv = [*prefix, *argv]
 
     env = os.environ.copy()
@@ -287,7 +341,7 @@ def run_worker_from_spec(
     if existing.get("subagents") and session_id:
         for item in existing["subagents"]:
             tracker.subagents[str(item.get("id"))] = item
-    containment_keys = ("containment", "containmentNote", "memHigh", "memMax", "memSwapMax")
+    containment_keys = ("containment", "containmentNote", "memHigh", "memMax", "memSwapMax", "nice")
     prior = {k: v for k, v in (existing.get("metrics") or {}).items() if k not in containment_keys}
     metrics = {**prior, **mem_meta}
 
@@ -301,7 +355,7 @@ def run_worker_from_spec(
         run_id,
         status="running",
         current_step="Launching agent" if not session_id else "Applying steering message",
-        scope_unit=scope_unit if prefix else "",
+        scope_unit=scope_unit if mem_meta["containment"] == "cgroup" else "",
         heartbeat_at=utc_now(),
         ended_at="",
         error="",
@@ -327,6 +381,14 @@ def run_worker_from_spec(
         start_new_session=True,
     )
     store.update_run(run_id, pid=proc.pid, pgid=proc.pid, heartbeat_at=utc_now())
+    tree: RunTree | None = None
+    memory_cap = parse_size(mem_meta.get("memMax")) if watched else None
+    last_watch = 0.0
+    over_memory = False
+    if hosted:
+        tree = RunTree(run_id, proc.pid)
+        identity = {"pid": proc.pid, "started": tree.known.get(proc.pid) or started_at(proc.pid)}
+        (store.root / "runs" / run_id / "agent.json").write_text(json.dumps(identity) + "\n")
 
     buf = b""
     err_tail = b""
@@ -385,6 +447,17 @@ def run_worker_from_spec(
                 if now_m >= deadline:
                     status = "deadline"
                     break
+                if watched and tree and now_m - last_watch >= WATCH_SECONDS:
+                    last_watch = now_m
+                    used = sum(p.rss for p in tree.poll())
+                    metrics["memRss"] = used
+                    if memory_cap and used > memory_cap:
+                        status, over_memory = "failed", True
+                        tracker.problem = (
+                            f"memory limit: the run used {used / 1024**3:.1f} GiB of {mem_meta['memMax']}; orch stopped it"
+                        )
+                        tracker.current_step = "Stopped at the memory limit"
+                        break
                 if not sel.get_map():
                     if proc.poll() is not None:
                         break
@@ -425,12 +498,16 @@ def run_worker_from_spec(
                     sync_live(force=True)
                 if proc.poll() is not None and not sel.get_map():
                     break
+        if watched and tree and (status in ("cancelled", "deadline") or over_memory):
+            tree.kill()  # at once: there is no result to wait for
         try:
             proc.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
             pass
     finally:
-        _kill_run(proc.pid, proc.pid, scope_unit if prefix else "")
+        if watched and tree:
+            tree.kill()  # before the leader dies and its children lose their parent
+        _kill_run(proc.pid, proc.pid, scope_unit if mem_meta["containment"] == "cgroup" else "")
         if proc.stdout:
             proc.stdout.close()
         if proc.stderr:
@@ -570,15 +647,47 @@ def verify_run(store: Store, run_id: str, command: list[str] | None = None, slot
     return result
 
 
+@contextmanager
+def supervisor_lock(store: Store, run_id: str) -> Iterator[None]:
+    """Held while a hosted run is supervised. The kernel drops it on a crash or a reboot, whatever the pid."""
+    path = store.root / "runs" / run_id / "supervisor.lock"
+    with path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def main() -> int:
     import argparse
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-spec", required=True)
+    ap.add_argument("--steer", action="store_true", help="Send the message in steer.json to the finished session")
     args = ap.parse_args()
-    spec = json.loads(Path(args.run_spec).read_text())
+    spec_path = Path(args.run_spec)
+    spec = json.loads(spec_path.read_text())
     store = Store()
-    run_worker_from_spec(store, spec)
+    if not spec.get("hosted"):
+        run_worker_from_spec(store, spec)
+        return 0
+    os.environ.pop("ORCH_RUN_ID", None)
+    with supervisor_lock(store, spec["run_id"]):
+        turn: dict[str, Any] = {}
+        if args.steer:
+            steer_path = spec_path.with_name("steer.json")
+            turn = json.loads(steer_path.read_text())
+            steer_path.unlink()
+        try:
+            run_worker_from_spec(
+                store, spec, session_id=turn.get("session_id", ""), prompt_override=turn.get("message")
+            )
+        except Exception as exc:
+            # Nobody sits at this machine: say it in the run, not only in a log file.
+            reason = f"supervisor error: {exc.__class__.__name__}: {exc}"
+            if isinstance(exc, FileNotFoundError):
+                reason = f"cannot start {spec['provider']}: command not found on this machine"
+            store.update_run(spec["run_id"], status="failed", error=reason[:400], ended_at=utc_now())
+            store.add_event(spec["run_id"], "failed", reason, actor="orch")
+            return 1
     return 0
 
 

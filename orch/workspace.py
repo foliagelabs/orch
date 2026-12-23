@@ -70,6 +70,7 @@ def prepare_workspace(
     run_id: str,
     branch: str | None = None,
     base_ref: str | None = None,
+    workspaces_dir: Path | None = None,
 ) -> tuple[Path, str]:
     """Create a fast hardlinked local clone on an isolated orch/<run_id> branch.
 
@@ -77,7 +78,7 @@ def prepare_workspace(
     swarms (Claude worktrees, Agy share/branch workspaces, Codex subagents) to manage
     internal branches without contending on the parent repo's .git directory.
     """
-    workspaces_dir = store_root / "workspaces"
+    workspaces_dir = workspaces_dir or store_root / "workspaces"
     workspaces_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     dest = (workspaces_dir / run_id).resolve()
     if dest.exists():
@@ -119,6 +120,7 @@ def prepare_workspace(
         raise RuntimeError(f"git checkout -b {target_branch} failed: {checkout.stderr.strip()}")
 
     hook_path = dest / ".git" / "hooks" / "pre-push"
+    hook_path.parent.mkdir(exist_ok=True)  # absent when the user's git template has no hooks
     hook_path.write_text(PROTECTED_PRE_PUSH_HOOK)
     hook_path.chmod(0o700)
     return dest, target_branch

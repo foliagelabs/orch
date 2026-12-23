@@ -6,6 +6,11 @@ commit could publish) and every file *name* is checked for:
 * personal home-directory paths (``/home/<user>``, ``/Users/<user>``, ``C:\\Users\\<user>``);
 * email addresses outside the reserved example domains and GitHub noreply addresses;
 * strings shaped like live credentials (API keys, access tokens, private key blocks);
+* private network addresses (RFC 1918, link-local, VPN mesh range, IPv6 unique-local and
+  link-local) and LAN host names; loopback and the documentation ranges are fine;
+* ssh material: known_hosts entries, public keys, key fingerprints and ``user@host`` targets
+  whose user is not a placeholder;
+* em dashes (the character or its HTML entity);
 * pre-release private configuration (the old environment-variable prefix and hash salt);
 * private terms: maintainer usernames and hostnames, internal repositories and endpoints.
 
@@ -114,6 +119,29 @@ LEGACY_RES = {
     "pre-release environment variable prefix": re.compile(r"\bFOLIAGE_[A-Z]"),
     "pre-release hash salt": re.compile(r"""(?i)["']foliage:"""),
 }
+# 10/8, 172.16/12, 192.168/16, 169.254/16 and 100.64/10. Four full octets, so version strings pass.
+PRIVATE_IPV4_RE = re.compile(
+    r"(?<![\w.])(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168|169\.254|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
+    r"\.\d{1,3}\.\d{1,3}(?!\w|\.\d)"
+)
+# Unique-local (fc00, 7 bits) and link-local (fe80, 10 bits): a full first group followed by at least two more colon-separated parts.
+PRIVATE_IPV6_RE = re.compile(r"(?i)(?<![\w:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:)+[0-9a-f]{0,4}(?![\w:])")
+# A label before the suffix is required, so ``~/.local/share`` and ``.local/bin`` are not host names.
+LAN_HOST_RE = re.compile(
+    r"(?i)(?<![\w.-])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:local|lan|home\.arpa|internal|ts\.net)(?![\w(-]|\.\w)"
+)
+SSH_RES = {
+    "ssh public key or known_hosts entry": re.compile(
+        r"\b(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp\d+)(?:@openssh\.com)?\s+AAAA[A-Za-z0-9+/]{20,}"
+    ),
+    "ssh key fingerprint": re.compile(r"\bSHA256:[A-Za-z0-9+/]{43}(?![A-Za-z0-9+/])"),
+}
+# ``user@host`` without a dot (dotted ones are caught as email addresses). Not preceded by characters
+# of npm scopes, paths or longer words; not followed by what makes it a version, ref or path.
+SSH_TARGET_RE = re.compile(r"(?<![\w.@/+%{}$-])([a-z_][a-z0-9_-]*)@([A-Za-z][A-Za-z0-9-]*)(?![\w@/({-]|\.\w)")
+PLACEHOLDER_USERS = frozenset({"alice", "bob", "carol", "git"})
+ALLOWED_TARGETS = frozenset({"user@host", "orch@localhost"})  # the generic form, and orch's own commit author
+EM_DASH_RE = re.compile("\\u2014|&" + "mdash;")
 TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-./_][a-z0-9]+)*")
 JOINER_RE = re.compile(r"([-./_])")
 
@@ -156,6 +184,15 @@ def scan_line(line: str, fingerprints: frozenset[str] = PRIVATE_TERM_FINGERPRINT
             problems.append(f"email address ({local[:2]}…@{domain})")
     problems.extend(f"possible {kind}" for kind, rx in CREDENTIAL_RES.items() if rx.search(line))
     problems.extend(kind for kind, rx in LEGACY_RES.items() if rx.search(line))
+    if PRIVATE_IPV4_RE.search(line) or PRIVATE_IPV6_RE.search(line):
+        problems.append("private network address")
+    if LAN_HOST_RE.search(line):
+        problems.append("LAN host name")
+    problems.extend(kind for kind, rx in SSH_RES.items() if rx.search(line))
+    if any(m.group(1) not in PLACEHOLDER_USERS and m.group(0) not in ALLOWED_TARGETS for m in SSH_TARGET_RE.finditer(line)):
+        problems.append("ssh target with a non-placeholder user")
+    if EM_DASH_RE.search(line):
+        problems.append("em dash")
     hits = {fingerprint(term) for term in candidate_terms(line)} & fingerprints
     problems.extend(f"private term (fingerprint {fp})" for fp in sorted(hits))
     return problems
@@ -239,6 +276,25 @@ class TestOpenSourceHygiene(unittest.TestCase):
             "pre-release env var": "FOLIAGE" + "_MACHINE=box",
             "pre-release salt": "salt = '" + "foliage" + ":'",
             "private term": "see Canary-Term/notes for details",
+            "10/8 address": "ssh to " + ".".join(("10", "1", "2", "3")),
+            "172.16/12 address": ".".join(("172", "20", "0", "5")) + ":22",
+            "192.168/16 address": "at " + ".".join(("192", "168", "1", "20")) + ".",
+            "link-local address": ".".join(("169", "254", "3", "4")),
+            "VPN mesh address": ".".join(("100", "101", "102", "103")),
+            "unique-local IPv6": "[" + ":".join(("fd12", "3456", "", "1")) + "]",
+            "link-local IPv6": ":".join(("fe80", "", "1c2d")) + "%eth0",
+            ".local name": "ping nas" + ".local",
+            ".lan name": "http://printer" + ".lan/status",
+            ".home.arpa name": "box" + ".home" + ".arpa",
+            ".internal name": "db.corp" + ".internal.",
+            "tailnet name": "laptop.tail1234" + ".ts" + ".net",
+            "public key": "ssh-" + "ed25519 " + "AAAA" + "C3Nz" * 10,
+            "known_hosts entry": "box ecdsa-" + "sha2-nistp256 " + "AAAA" + "E2Vj" * 10,
+            "rsa key": "ssh-" + "rsa " + "AAAA" + "B3Nz" * 10,
+            "key fingerprint": "SHA" + "256:" + "a1B+" * 10 + "xyz",
+            "ssh target": "ssh someone" + "@" + "buildbox",
+            "em dash": "one " + chr(0x2014) + " two",
+            "em dash entity": "one &" + "mdash; two",
         }
         for kind, text in planted.items():
             with self.subTest(kind=kind):
@@ -253,6 +309,15 @@ class TestOpenSourceHygiene(unittest.TestCase):
             "pip install foliage-orch && git clone https://github.com/foliagelabs/orch",
             "@contextlib.contextmanager",
             "the hash is 3b83ef96387f14655fc854ddc3c6bd57 and the salt defaults to 'orch:'",
+            "listen on 127.0.0.1 or 0.0.0.0; try 192.0.2.7, 198.51.100.1 and 203.0.113.9",
+            "version 10.4.1, Chrome/120.0.6099.109, build 1.10.0.0.1 and 100.200.1.1",
+            "fd = os.open(path); std::fs, 12:34:56 and 2001:db8::1",
+            "~/.local/share/orch-live-test, .local/bin/python3 and $HOME/.local; threading.local() is per thread",
+            "ssh alice@build-box, bob@dev-workstation, carol@nas or git@github",
+            "an ssh alias or user@host; commits by orch@localhost",
+            "@property, @operator \u00b7 host, f\"@{grp['operator']}\", @types/node and npm i left-pad@latest/x",
+            "uses: actions/checkout@" + "0" * 40,
+            "ssh-ed25519 keys, SHA256:<fingerprint> and an en dash \u2013 are fine",
         ]
         for text in clean:
             with self.subTest(text=text):

@@ -986,7 +986,8 @@ def _collect_usage_state(
     stamp = now_local.strftime("%Y-%m-%dT%H:%M")
     now_utc_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(timespec="seconds")
 
-    runs = store.list_runs(limit=limit)
+    # Runs on other machines used that machine's logins: `orch sync-usage` there reports them.
+    runs = [r for r in store.list_runs(limit=limit) if not r.get("remote")]
     resolver = build_resolver(store, runs, home=home)
 
     cache_path = primary_state / "files-v1.json"

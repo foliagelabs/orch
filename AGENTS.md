@@ -24,6 +24,9 @@ for Claude Code, Codex, and Antigravity. Architecture and user docs live in [REA
 6. **Gate first.** Run `sh tools/gate.sh` before committing or opening a pull request.
 7. **Branch discipline.** Never push directly to `main`, never force-push, never use `git add -A` (stage
    explicit paths), and never merge without maintainer approval.
+8. **Hosts stay compatible.** Machines can run different versions. Keep the host agent's request format
+   compatible and the database additive (new tables only). Bump `PROTOCOL` in `orch/host_agent.py` for an
+   incompatible change. Tests never contact a real machine.
 
 ## Layout
 
@@ -32,6 +35,10 @@ for Claude Code, Codex, and Antigravity. Architecture and user docs live in [REA
 | `orch/cli.py` | argparse CLI and exit-code mapping |
 | `orch/supervisor.py` | dispatch, detached supervisor loop, containment, cancel, steer, verify |
 | `orch/clients.py` | provider command profiles (`solo` / `swarm`), stream-json normalization, preflight |
+| `orch/hosts.py` | other machines, main side: dispatch, follower, pull, exec, prune |
+| `orch/remote.py` | strict ssh transport and installing orch on a host |
+| `orch/host_agent.py` | host side: answers one request per ssh connection |
+| `orch/proctree.py` | process-tree tracking where no cgroup holds a run |
 | `orch/workspace.py` | isolated clones, `pre-push` guard, build lock |
 | `orch/store.py` | SQLite WAL store and run document serializer |
 | `orch/mcp_server.py` | stdio JSON-RPC 2.0 MCP server |
@@ -42,4 +49,6 @@ for Claude Code, Codex, and Antigravity. Architecture and user docs live in [REA
 | `orch/doctor.py`, `orch/prune.py` | `orch doctor` and `orch prune` |
 | `orch/mock_worker.py` | deterministic offline worker used by `--provider mock` |
 | `tests/` | offline test suite, including the open-source hygiene guard |
+| `tests/_fake_ssh.py` | stand-in for `ssh` that runs the far side in a temporary directory |
+| `tools/hosts_live_test.sh` | live test plan for hosts as a script, the host as an argument |
 | `systemd/` | user units for scheduled `orch sync-usage` |

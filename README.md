@@ -44,6 +44,7 @@ steer, verify, and cancel the others over MCP.
 - [Install](#install)
 - [60-second quickstart](#60-second-quickstart)
 - [Drive everything from one window (MCP)](#drive-everything-from-one-window-mcp)
+- [Other machines](#other-machines)
 - [Command reference](#command-reference)
 - [Providers and swarm profiles](#providers-and-swarm-profiles)
 - [Configuration](#configuration)
@@ -207,10 +208,115 @@ status to your webhook from MCP-dispatched runs, add `ORCH_PUSH_DASHBOARD=1` to 
 | `orch_steer`     | Sends a follow-up turn to a finished run's session (blocks until the turn completes).         |
 | `orch_verify`    | Runs the workspace's `tools/gate.sh` under the local build lock.                              |
 | `orch_cancel`    | Stops an active run and its whole cgroup scope or process group.                              |
+| `orch_hosts`     | Lists [other machines](#other-machines) and their state (only when hosts are configured).     |
+| `orch_pull`      | Fetches a finished remote run's branch, and optional `files` (only when hosts are configured). |
+
+With hosts configured and enabled, `orch_dispatch` and `orch_verify` also accept `host`.
 
 The server speaks JSON-RPC 2.0 over stdio, negotiates MCP protocol versions `2024-11-05` through
 `2025-11-25`, ignores notifications as the spec requires, and reports tool failures in-band (`isError`).
 The client's name and version are recorded on each run as `dispatchedBy`.
+
+## Other machines
+
+`orch hosts` lets orch run work on your other machines over ssh and bring the branch back. Use it to keep
+long swarms going while your laptop is closed, or to run heavy tests somewhere else. A machine you list is
+called a **host**; the machine you type on is the main machine.
+
+```jsonc
+// ~/.config/orch/config.json on the main machine
+{
+  "hosts": [
+    {
+      "name": "build-box",                 // required: the name you use in commands
+      "ssh": "alice@build-box",            // required: ssh alias or user@host
+      "providers": ["claude", "codex"],    // CLIs orch may use there (default: claude, codex, agy)
+      "max_runs": 4,                       // runs and exec commands at once, 1-64 (default 2)
+      "nice": 10,                          // CPU priority, 0-19; higher yields more (default 10)
+      "min_free_memory": "4G",             // no new work below this (default 2G)
+      "min_free_disk": "20G",              // no new work below this (default 5G)
+      "memory_limits": { "swarm": ["12G", "16G"] },  // as the top-level key (default: that machine's own)
+      "orch_home": "~/.local/share/orch",  // orch's data directory there (this is the default)
+      "workspace_root": "~/orch-work",     // where clones go there (default: <orch_home>/workspaces)
+      "path": ["~/.npm-global/bin"],       // extra PATH directories for Python and the CLIs
+      "note": "desk machine",              // free text shown by `orch hosts`
+      "enabled": true                      // false = start nothing new there
+    },
+    { "name": "fast-laptop", "ssh": "fast-laptop" },
+    { "name": "old-laptop", "ssh": "old-laptop", "providers": ["claude"], "max_runs": 1, "enabled": false }
+  ]
+}
+```
+
+Names use letters, digits, `-`, `_` and `.`; `auto` and `local` are reserved. Paths must be absolute or
+start with `~/`. An unknown key is an error.
+
+### What to prepare on each machine
+
+- **ssh key login and a known host key.** Connect once by hand and check the key. orch never accepts or
+  changes one. Put ports and IPv6 addresses in `~/.ssh/config` and use the alias.
+- **Python 3.11+ and git.** `orch hosts setup` copies orch itself; it needs no package index and no sudo.
+- **Provider CLIs, logged in there by you.** orch never copies a login. On macOS, a login kept in the
+  keychain (the system password store) may not be readable over ssh; orch says so.
+- **On Linux, `loginctl enable-linger`.** Lingering keeps your user services alive after logout, so that
+  systemd scopes (the memory-capped groups) outlive the ssh login. Without it orch watches the process tree
+  itself.
+
+### Commands
+
+| Command | With other machines |
+| --- | --- |
+| `orch hosts [list [NAME]] [--json]` | Reachability, logins, free memory and disk, load, and runs. Spends no tokens. |
+| `orch hosts setup NAME` | Install or update orch there from this checkout. |
+| `orch hosts enable\|disable NAME` | Allow or stop new work there. Runs already there go on. |
+| `orch dispatch --host NAME\|auto\|local` | Run there. `auto` picks the least busy host that is logged in and has room, else this machine. |
+| `orch pull RUN_ID [--files PATH] [--max-size SIZE]` | Fetch a finished run's branch now. `--files` (repeatable) also copies git-ignored or untracked results, up to `--max-size` (default 200M). |
+| `orch exec --host NAME --repo R [--commit C] [--timeout SEC] -- CMD ...` | Run a command on one commit (default `HEAD`) in a clean clone there, which is deleted afterwards. Returns the command's exit code; 255 means the host did not answer. |
+| `orch verify RUN_ID [--host NAME]` | With `--host`: check the pulled workspace's current files on that host. Without it: here if the workspace is here, else on the run's host. |
+| `orch cancel` / `steer` / `status` / `open RUN_ID` | Work for remote runs too. `open` prints the ssh command; `--exec` runs it. |
+| `orch prune` | Also cleans hosts: pulled workspaces, unused mirrors (bare copies of your repos), and `exec` leftovers. |
+
+### A worked example
+
+```bash
+# with "build-box" in config.json, and one manual `ssh alice@build-box` done before
+orch hosts setup build-box
+orch dispatch --repo my-app --host build-box --provider claude --mode swarm \
+  --title "Parser hardening" --prompt "Add property tests for the parser and fix what they find"
+orch status                 # the run, its machine, and its steps
+
+# close the lid; the run goes on. Open it later:
+orch status                 # catches up; a finished run's branch is pulled in the background
+orch inspect <run-id>       # diffstat of the local workspace
+orch exec --host build-box --repo ~/.local/share/orch/workspaces/<run-id> -- sh tools/gate.sh
+```
+
+The last line runs your test gate on the pulled commit. To include uncommitted files in the check, use
+`orch verify <run-id> --host build-box`.
+
+### How it behaves
+
+- The run belongs to the machine that does it. It goes on when the connection drops.
+- An unreachable host shows the last contact and never fails a run by itself. A run fails only on the
+  host's own word, for example if it says the dispatch never arrived.
+- A cancel for a silent host is saved and sent later. Until then the run is not stopped.
+- A small background process (the follower) copies status and pulls the branch when a run ends. After
+  24 hours of silence it stops; `orch status` starts it again.
+- Uncommitted files come along as uncommitted files, up to 200 MB; above that they stay on the host.
+  Git-ignored results come only with `--files`.
+- A local workspace that you changed is left as it is; new work is kept under `refs/orch-host/`.
+- `prune` deletes a remote workspace only when everything in it has been pulled, even with `--force`.
+- Without a `hosts` entry nothing changes, and `--host X` stays a board label. With one, `--host` must be a
+  configured name, `auto`, `local`, or this machine's own label.
+
+### Limits
+
+- Git LFS files (large files stored outside git) and submodule contents do not travel.
+- Where no systemd scope holds a run (always on macOS), orch measures memory by adding up the resident
+  memory of its processes every 2 seconds, so a very fast allocation can overshoot.
+- `--host auto` knows nothing about GPUs or browsers. Keep that work on the main machine.
+- The provider CLI on the host receives the prompt as an argument, as it does for a local run.
+- `sync-usage` and `push-usage` here do not count remote runs. Run `orch sync-usage` on that machine.
 
 ## Command reference
 
@@ -221,20 +327,23 @@ Run `orch <command> --help` for every flag.
 | `orch init [--workspace-root DIR] [--provider P] [--status-url URL] [--print] [--force]` | Write a commented starter `~/.config/orch/config.json` (mode 600). Refuses to overwrite without `--force`. |
 | `orch doctor [--auth] [--json]` | Check Python, git, disk space, containment, config, webhook, secrets file permissions, provider CLIs, and tmux. Output is safe to paste into issues. |
 | `orch preflight [PROVIDER ...] [--json]` | Check CLI versions and logins without spending tokens. |
-| `orch dispatch --repo R --title T --prompt P [...]` | Start a run. Key flags: `--provider claude\|codex\|agy\|mock`, `--mode solo\|swarm`, `--model`, `--effort`, `--max-subagents N`, `--timeout SEC`, `--yolo`, `--claude-teams`, `--simulate` (mock), `--push`, `--wait`, `--json`. |
+| `orch dispatch --repo R --title T --prompt P [...]` | Start a run. Key flags: `--provider claude\|codex\|agy\|mock`, `--mode solo\|swarm`, `--model`, `--effort`, `--max-subagents N`, `--timeout SEC`, `--yolo`, `--claude-teams`, `--simulate` (mock), `--push`, `--host`, `--wait`, `--json`. |
 | `orch status [--json] [--limit N]` | Active and recent runs grouped by `@operator · host`. |
 | `orch watch [--interval SEC]` | Full-screen live terminal monitor. |
 | `orch inspect RUN_ID` | Run document, workspace diffstat, and events as JSON. |
 | `orch steer RUN_ID MESSAGE` | Resume a finished run's session with a follow-up prompt. |
-| `orch verify RUN_ID [--command CMD ...]` | Run `tools/gate.sh` (or a custom command) in the workspace under a `flock` build lock. |
+| `orch verify RUN_ID [--command CMD ...] [--host NAME]` | Run `tools/gate.sh` (or a custom command) in the workspace under a `flock` build lock. |
 | `orch cancel RUN_ID` | Stop an active run (never signals finished runs). |
-| `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Skips active runs, uncommitted work, and unpushed commits unless `--force`. |
+| `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Skips active runs, uncommitted work, and unpushed commits unless `--force`. Also cleans [other machines](#other-machines). |
 | `orch open RUN_ID [--exec]` | Print (or launch) the native CLI command that resumes the run's session. |
 | `orch board [--host H] [--port P]` | Serve the read-only web board (default `127.0.0.1:4410`). |
 | `orch ui [--session NAME] [--front-door CLI]` | tmux layout: your main CLI on the left, `orch watch` on the right. |
 | `orch sync-usage [--dry-run] [--json] [--days N] [--machine NAME] [--no-limits]` | Collect local usage and quotas; POST them when a webhook is configured. |
 | `orch export-dashboard [--out FILE]` | Print run documents exactly as the webhook would receive them (offline). |
 | `orch push-dashboard` / `orch push-usage` | POST run documents / orch-run usage to the webhook. |
+| `orch hosts [list\|setup\|enable\|disable] [NAME]` | List, install, enable, or disable [other machines](#other-machines). |
+| `orch pull RUN_ID [--files PATH] [--max-size SIZE]` | Fetch a finished remote run's branch. |
+| `orch exec --host NAME --repo R [--commit C] -- CMD ...` | Run a command on one commit on another machine. |
 | `orch mcp` | Run the stdio MCP server. |
 
 Exit codes: `0` success; `1` operational failure (failed run, failing gate, unknown run, invalid input);
@@ -277,6 +386,7 @@ keys that start with `//` are comments.
   "status_preview_header": "X-Orch-Preview",
   "auto_push": false,                   // stream run snapshots during runs
   "hash_salt": "orch:",                 // salt for hashed account identities
+  "hosts": [],                          // other machines over ssh, see "Other machines"
   "include_roots": [],                  // usage scope; empty = every local project
   "project_map": { "~/code/monorepo/services": "services" }  // path prefix -> usage label
 }
@@ -312,6 +422,9 @@ Files orch reads and writes:
 | `~/.local/share/orch/workspaces/<run-id>/` | Isolated clones (reclaim with `orch prune`). |
 | `~/.local/share/orch/runs/<run-id>/` | Run spec and supervisor log. |
 | `~/.local/share/orch/usage/` | Incremental usage offsets and the local account timeline. |
+| `~/.local/share/orch/locks/` | Lock files; with hosts, also follower logs. |
+| `<orch_home>/app/`, `<orch_home>/mirrors/` | On a host: the installed orch, and bare copies of the repos sent there. |
+| `<orch_home>/bin/orch` | On a host: starts the installed orch by hand, for example `status` at that machine. |
 
 A broken `config.json` is an error, never silently ignored: settings such as `include_roots` limit what
 data may leave your machine, so orch fails closed (exit code 2) instead of falling back to defaults.
@@ -339,6 +452,8 @@ read this before you use `--yolo`.
   behavior yet.
 - **Build lock.** `orch verify` serializes heavy `tools/gate.sh` runs with `flock`, so parallel agents do
   not thrash the machine with concurrent builds.
+- **Other machines.** ssh runs with strict host keys, no password prompts, and no agent or port forwarding. No
+  login or token is copied. Listing a host lets orch run agents there with that account's rights.
 - **Web board.** Read-only, bound to `127.0.0.1` by default, rejects foreign `Host` headers (DNS-rebinding
   guard), and sends a strict Content-Security-Policy. It shows prompts and summaries, so orch warns if you
   bind it to another interface.
@@ -442,6 +557,10 @@ CF-Access-Client-Id / CF-Access-Client-Secret    (when configured)
 }
 ```
 
+A run on [another machine](#other-machines) also has a `machine` object: `name`, `reachable`,
+`lastContact`, `pulled`, `confirmed` (the host has the run), and when they apply `error`, `pullError`, and
+`cancelRequested`. It never contains an address, user name, or path.
+
 `lane` is the project label described in [Usage tracking](#usage-tracking-and-privacy-contract). Run
 documents contain prompts and summaries, so only publish them to an endpoint you trust.
 
@@ -464,7 +583,7 @@ The units expect `orch` on `PATH` (for example `~/.local/bin` from pipx) and a c
 | --- | --- |
 | Linux with a systemd user session | Full support, including cgroup v2 memory caps. |
 | Linux without systemd, containers, CI | Supported; process-group containment, no memory caps. |
-| macOS | Supported; process-group containment, no memory caps. |
+| macOS | Supported; process-group containment, no memory caps for local runs. As a [host](#other-machines), orch watches the process tree and enforces the memory limit. |
 | WSL2 | Supported; memory caps when systemd is enabled in WSL. |
 | Native Windows | Not supported (POSIX process groups, `fcntl`, and shell hooks are required). |
 

@@ -11,19 +11,27 @@ import subprocess
 import sys
 import time
 
-from . import __version__
+from . import __version__, hosts
 from .board import create_server, is_loopback_host
 from .clients import PROVIDERS, REAL_PROVIDERS, preflight
-from .config import ConfigError, config_path, setting, starter_config, tilde, write_starter_config
+from .config import (
+    ConfigError,
+    config_path,
+    parse_size,
+    set_host_enabled,
+    setting,
+    starter_config,
+    tilde,
+    write_starter_config,
+)
 from .doctor import format_checks, run_checks, summarize
 from .mcp_server import serve_stdio
 from .prune import DEFAULT_OLDER_THAN_DAYS, format_report, parse_statuses, prune_workspaces
 from .push import push_to_dashboard, push_usage_to_dashboard
 from .store import Store
-from .supervisor import cancel_run, dispatch_background, steer_run, verify_run
 from .usage_sync import sync_usage_to_dashboard
 from .webhook import InsecureWebhook, WebhookNotConfigured, resolve_webhook
-from .workspace import inspect_workspace
+from .workspace import resolve_repo_path
 
 
 def render_terminal_table(snapshot: dict) -> str:
@@ -41,6 +49,11 @@ def render_terminal_table(snapshot: dict) -> str:
         tag = " (this machine)" if (
             grp["operator"] == snapshot["localOperator"] and grp["host"] == snapshot["localHost"]
         ) else ""
+        machine = grp.get("machine") or {}
+        if machine.get("reachable") is False:
+            tag = f"  UNREACHABLE, last contact {hosts.ago(machine['lastContact'])}: {machine['error']}"
+        elif machine:
+            tag = f"  last contact {hosts.ago(machine['lastContact'])}"
         lines.append(f"\n@{grp['operator']} · {grp['host']}{tag}  ({grp['activeCount']} active)")
         lines.append("-" * 92)
         for r in grp["runs"]:
@@ -51,12 +64,33 @@ def render_terminal_table(snapshot: dict) -> str:
                 f"{r['title'][:30]:<30}  {elapsed:>5}{gate}"
             )
             lines.append(f"      id={r['runId']}  step={r['currentStep'] or r['error'] or '-'}")
+            where = _machine_line(r.get("machine"), r["status"])
+            if where:
+                lines.append(f"      {where}")
             for sub in r.get("subagents") or []:
                 lines.append(f"        └─ [{sub.get('state','?'):<7}] {sub.get('name','worker')}: {sub.get('step','')}")
             drill = r.get("drillIn") or {}
             if drill.get("command"):
                 lines.append(f"      drill-in: {drill['command']}" + (f"  |  {drill['url']}" if drill.get("url") else ""))
     return "\n".join(lines)
+
+
+def _machine_line(machine: dict | None, status: str) -> str:
+    """One plain sentence when a run on another machine is in a state worth knowing."""
+    if not machine:
+        return ""
+    name = machine["name"]
+    if status in ("starting", "running"):
+        if machine.get("cancelRequested"):
+            return f"on {name}: the cancel is saved and is sent when the machine answers"
+        if machine["reachable"] is False:
+            return f"on {name}: last known state, the run may go on there"
+        return f"on {name}" + ("" if machine["confirmed"] else ": not confirmed yet")
+    if machine["pulled"]:
+        return f"on {name}: branch pulled"
+    if not machine["confirmed"]:
+        return f"on {name}: never started there"
+    return f"on {name}: branch not pulled yet" + (f" ({machine['pullError']})" if machine.get("pullError") else "")
 
 
 def wait_for_runs(store: Store, run_ids: list[str], timeout_sec: float = 60.0) -> list[dict]:
@@ -126,7 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--yolo", action="store_true", help="Bypass the provider CLI's approvals/sandbox (use with care)")
     p_disp.add_argument("--claude-teams", action="store_true")
     p_disp.add_argument("--operator")
-    p_disp.add_argument("--host")
+    p_disp.add_argument(
+        "--host",
+        help="Run on this configured machine, or `auto` / `local` (without configured hosts: a label for the board)",
+    )
     p_disp.add_argument("--dispatched-by", help="Orchestrator label shown on the board (e.g. 'Claude Code')")
     p_disp.add_argument("--simulate", choices=REAL_PROVIDERS, help="With --provider mock: which CLI's stream to imitate")
     p_disp.add_argument("--mock-duration", type=float, default=1.2)
@@ -150,7 +187,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ver = sub.add_parser("verify", help="Run the workspace's tools/gate.sh under the local build lock")
     p_ver.add_argument("run_id")
+    p_ver.add_argument("--host", help="Run the check on this configured machine instead")
     p_ver.add_argument("--command", dest="verify_cmd", nargs="+", help="Optional override verification command")
+
+    p_hosts = sub.add_parser("hosts", help="Other machines orch may use over ssh: list, set up, enable, disable")
+    p_hosts.add_argument("action", nargs="?", choices=("list", "setup", "enable", "disable"), default="list")
+    p_hosts.add_argument("name", nargs="?", help="Host name from config.json")
+    p_hosts.add_argument("--json", action="store_true")
+
+    p_pull = sub.add_parser("pull", help="Fetch a finished remote run's branch into the usual local workspace")
+    p_pull.add_argument("run_id")
+    p_pull.add_argument(
+        "--files", action="append", default=[], metavar="PATH", help="Also copy git-ignored results under PATH (repeatable)"
+    )
+    p_pull.add_argument(
+        "--max-size", default=hosts.DEFAULT_FILES_LIMIT, help=f"Refuse --files above this size (default: {hosts.DEFAULT_FILES_LIMIT})"
+    )
+    p_pull.add_argument("--json", action="store_true")
+
+    p_exec = sub.add_parser(
+        "exec",
+        help="Run a command on one commit in a clean clone on another machine",
+        usage="orch exec --host NAME --repo R [--commit C] [--timeout SEC] -- COMMAND ...",
+    )
+    p_exec.add_argument("--host", required=True)
+    p_exec.add_argument("--repo", required=True, help="Repo name under the workspace root, or a path")
+    p_exec.add_argument("--commit", default="HEAD", help="Commit, branch or tag of the local repo (default: HEAD)")
+    p_exec.add_argument("--timeout", type=int, default=7200, help="Seconds before the command is stopped (default: 7200)")
 
     p_can = sub.add_parser("cancel", help="Stop an active agent or swarm cleanly")
     p_can.add_argument("run_id")
@@ -218,7 +281,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    command: list[str] = []
+    if argv[:1] == ["exec"] and "--" in argv:
+        # Everything after the first `--` belongs to the command, further dashes included.
+        cut = argv.index("--")
+        argv, command = argv[:cut], argv[cut + 1 :]
     args = build_parser().parse_args(argv)
+    args.command = command
     try:
         return _run(args)
     except ConfigError as exc:
@@ -275,8 +345,30 @@ def _run(args: argparse.Namespace) -> int:
 
     store = Store()
 
+    if args.cmd == "hosts":
+        return _hosts(store, args)
+
+    if args.cmd == "pull":
+        return _pull(store, args)
+
+    if args.cmd == "exec":
+        host = hosts.get_host(args.host)
+        _, repo = resolve_repo_path(args.repo)
+        sha = hosts._resolve_commit(repo, args.commit)
+        try:
+            code, note = hosts.exec_on(store, host, repo, sha, args.command, timeout=args.timeout)
+        except hosts.RemoteError as exc:
+            print(f"orch: {exc}", file=sys.stderr)
+            return 255 if exc.offline else 1  # 255: no verdict, as ssh itself says it
+        except KeyboardInterrupt:
+            print("orch: stopped; the command is ended there too", file=sys.stderr)
+            return 130
+        if note:
+            print(f"orch: {host.name}: {note}", file=sys.stderr)
+        return code
+
     if args.cmd == "dispatch":
-        run = dispatch_background(
+        run, remarks = hosts.dispatch(
             store,
             repo=args.repo,
             provider=args.provider,
@@ -297,16 +389,22 @@ def _run(args: argparse.Namespace) -> int:
             mock_duration=args.mock_duration,
             auto_push=True if args.push else None,
         )
-        if args.wait:
+        for remark in remarks:
+            print(f"orch: {remark}", file=sys.stderr)
+        if args.wait and run.get("remote"):
+            run = hosts.wait_finished(store, run["run_id"], timeout=args.timeout + 60)
+        elif args.wait:
             done = wait_for_runs(store, [run["run_id"]], timeout_sec=args.timeout + 15)
             run = done[0] if done else run
         if args.json:
             print(json.dumps(store.to_dashboard_doc(run), indent=2))
         else:
-            print(f"Dispatched {run['run_id']} ({run['provider']} {run['mode']}) on {run['repo']} [{run['branch']}] -> {run['status']}")
+            place = f" @ {run['remote']['host_name']}" if run.get("remote") else ""
+            print(f"Dispatched {run['run_id']} ({run['provider']} {run['mode']}) on {run['repo']} [{run['branch']}]{place} -> {run['status']}")
         return 0 if run["status"] not in ("failed", "deadline") else 1
 
     if args.cmd == "status":
+        hosts.refresh(store, wait=1.5)
         snap = store.grouped_snapshot(limit=args.limit)
         print(json.dumps(snap, indent=2) if args.json else render_terminal_table(snap))
         return 0
@@ -314,6 +412,7 @@ def _run(args: argparse.Namespace) -> int:
     if args.cmd == "watch":
         try:
             while True:
+                hosts.refresh(store)
                 sys.stdout.write("\033[2J\033[H")
                 sys.stdout.write(render_terminal_table(store.grouped_snapshot()) + "\n")
                 sys.stdout.flush()
@@ -322,29 +421,21 @@ def _run(args: argparse.Namespace) -> int:
             return 0
 
     if args.cmd == "inspect":
-        run = store.get_run(args.run_id)
-        if not run:
-            raise ValueError(f"Unknown run_id: {args.run_id}")
-        payload = {
-            "run": store.to_dashboard_doc(run),
-            "workspace": inspect_workspace(Path(run["workspace_path"])),
-            "events": store.list_events(args.run_id),
-        }
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(hosts.inspect(store, args.run_id), indent=2))
         return 0
 
     if args.cmd == "steer":
-        updated = steer_run(store, args.run_id, args.message)
+        updated = hosts.steer(store, args.run_id, args.message)
         print(json.dumps(store.to_dashboard_doc(updated), indent=2))
         return 0
 
     if args.cmd == "verify":
-        res = verify_run(store, args.run_id, command=args.verify_cmd)
+        res = hosts.verify(store, args.run_id, command=args.verify_cmd, host=args.host)
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "pass" else 1
 
     if args.cmd == "cancel":
-        res = cancel_run(store, args.run_id)
+        res = hosts.cancel(store, args.run_id)
         print(f"Cancelled {res['run_id']} -> {res['status']}")
         return 0
 
@@ -356,13 +447,29 @@ def _run(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             force=args.force,
         )
+        remote = hosts.prune_hosts(
+            store,
+            statuses=parse_statuses(args.status),
+            older_than_days=None if args.all_finished else args.older_than_days,
+            dry_run=args.dry_run,
+        )
+        if remote:
+            report["hosts"] = remote
         print(json.dumps(report, indent=2) if args.json else format_report(report))
+        if remote and not args.json:
+            print(hosts.format_prune(remote, args.dry_run))
         return 0
 
     if args.cmd == "open":
         run = store.get_run(args.run_id)
         if not run:
             raise ValueError(f"Unknown run_id: {args.run_id}")
+        if run.get("remote"):
+            argv, there = hosts.open_command(store, run)
+            print(f"Machine: {run['remote']['host_name']}")
+            print(f"Command: {there}")
+            print(f"From here: {shlex.join(argv)}")
+            return subprocess.call(argv) if args.do_exec else 0
         drill = run.get("drill_in") or {}
         cmd_str = drill.get("command", "")
         if drill.get("url"):
@@ -436,6 +543,42 @@ def _run(args: argparse.Namespace) -> int:
         return _sync_usage(store, args)
 
     return 1
+
+
+def _hosts(store: Store, args: argparse.Namespace) -> int:
+    if args.action == "list":
+        items = hosts.overview(store, only=hosts.get_host(args.name).name if args.name else None)
+        print(json.dumps(items, indent=2) if args.json else hosts.format_hosts(items))
+        return 0
+    if not args.name:
+        raise ValueError(f"Which one? orch hosts {args.action} NAME")
+    if args.action == "setup":
+        item = hosts.setup(store, args.name)
+        print(json.dumps(item, indent=2) if args.json else hosts.format_hosts([item]))
+        return 0 if item["state"] in ("ready", "full") and item.get("git") else 1
+    hosts.get_host(args.name)
+    set_host_enabled(args.name, args.action == "enable")
+    print(f"{args.name}: {args.action}d" + ("" if args.action == "enable" else " (runs already there go on)"))
+    return 0
+
+
+def _pull(store: Store, args: argparse.Namespace) -> int:
+    limit = parse_size(args.max_size)
+    if limit is None:
+        raise ValueError(f"--max-size must be a size such as 200M or 2G (got {args.max_size!r})")
+    result = hosts.pull(store, args.run_id)
+    files = hosts.pull_files(store, args.run_id, args.files, limit) if args.files else {}
+    if args.json:
+        print(json.dumps({**result, "files": files}, indent=2))
+        return 0
+    print(f"Pulled {args.run_id} into {tilde(result['workspace'])} at {result['head'][:12]}")
+    if result["uncommitted"]:
+        print(f"  {result['uncommitted']} uncommitted file(s) there")
+    for note in result["notes"]:
+        print(f"  note: {note}")
+    if files:
+        print(f"  copied {len(files)} file(s), {sum(files.values()) / 1e6:.1f} MB")
+    return 0
 
 
 def _sync_usage(store: Store, args: argparse.Namespace) -> int:
