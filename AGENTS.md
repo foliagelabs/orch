@@ -41,6 +41,8 @@ for Claude Code, Codex, and Antigravity. Architecture and user docs live in [REA
 | `orch/usage_sync.py`, `orch/projects.py`, `orch/usage_prices.py` | unified usage collection, project labels, list prices |
 | `orch/machine.py` | machine readings (`orch machine`, `orch report-machine`), history, written-today counters |
 | `orch/doctor.py`, `orch/prune.py` | `orch doctor` and `orch prune` |
+| `orch/reap.py` | `orch reap` local stale-run reaper and remote-stale reporter |
+| `orch/watch_events.py` | `orch watch-events` read-only run-completion and watch-dir event watcher |
 | `orch/mock_worker.py` | deterministic offline worker used by `--provider mock` |
 | `tests/` | offline test suite, including the open-source hygiene guard |
-| `systemd/` | user units for scheduled `orch sync-usage` and `orch report-machine` |
+| `systemd/` | user units for scheduled `orch sync-usage`, `orch report-machine`, and `orch reap` |

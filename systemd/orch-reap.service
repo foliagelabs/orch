@@ -1,0 +1,18 @@
+[Unit]
+Description=orch stale-run reaper (marks dead local runs failed)
+Documentation=https://github.com/foliagelabs/orch
+
+[Service]
+Type=oneshot
+# Requires `orch` on PATH (pip install / pipx / uv tool install).
+# Optional webhook updates use ~/.config/orch/config.json and ~/.config/orch/status.env.
+# Check first with: orch reap --dry-run
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env orch reap
+StandardOutput=journal
+StandardError=journal
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=30
+NoNewPrivileges=true

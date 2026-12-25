@@ -1,0 +1,12 @@
+[Unit]
+Description=Run orch stale-run reaper every 5 minutes
+Documentation=https://github.com/foliagelabs/orch
+
+[Timer]
+OnBootSec=1min
+OnCalendar=*:0/5
+AccuracySec=15s
+Unit=orch-reap.service
+
+[Install]
+WantedBy=timers.target

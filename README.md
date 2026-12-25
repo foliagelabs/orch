@@ -186,6 +186,9 @@ answer. `--title "<new title>"` also gives the run a new title.
 
 - A follow-up is for finishing or fixing the same piece of work. A new piece of work deserves a new run with
   its own title.
+- Each follow-up updates `turn_started_at` (serialized as `turnStartedAt`, with `metrics.turnElapsedSec` while
+  active) while preserving the run's original `started_at`. `orch status` displays both the current turn
+  duration and total span when a run has been steered (for example `6m (span 21h)`).
 - A run's background processes end with it. So a run should not end while its tests are still waiting: tell
   the agent to wait for them.
 - A follow-up that gets no answer (no text, no tool call, no error) ends as `failed`. Send it again.
@@ -238,10 +241,12 @@ Run `orch <command> --help` for every flag.
 | `orch dispatch --repo R --title T --prompt P [...]` | Start a run. Key flags: `--provider claude\|codex\|agy\|mock`, `--mode solo\|swarm`, `--model`, `--effort`, `--max-subagents N`, `--timeout SEC`, `--yolo`, `--claude-teams`, `--simulate` (mock), `--push`, `--wait`, `--json`. |
 | `orch status [--json] [--limit N]` | Active and recent runs grouped by `@operator · host`. |
 | `orch watch [--interval SEC]` | Full-screen live terminal monitor. |
+| `orch watch-events [--run-id ID ...] [--all-runs] [--watch-dir DIR ...] [--state-file FILE] [--interval SEC] [--timeout SEC] [--once] [--stream] [--json]` | Event-driven wakeup emitting `run_ended` (read-only on `state.db`) and `file_ready` JSON events. |
 | `orch inspect RUN_ID` | Run document, workspace diffstat, and events as JSON. |
 | `orch steer RUN_ID MESSAGE [--title TITLE]` | Resume a finished run's session with a [follow-up](#follow-ups) prompt, and optionally rename the run. |
 | `orch verify RUN_ID [--command CMD ...]` | Run `tools/gate.sh` (or a custom command) in the workspace under a `flock` build lock. |
 | `orch cancel RUN_ID` | Stop an active run (never signals finished runs). |
+| `orch reap [--dry-run] [--json] [--grace-sec SEC] [--stale-sec SEC] [--no-push]` | Mark dead local-host active runs `failed` and report stale remote-host runs as `remote-stale` without mutating them. |
 | `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Skips active runs, uncommitted work, and unpushed commits unless `--force`. |
 | `orch open RUN_ID [--exec]` | Print (or launch) the native CLI command that resumes the run's session. |
 | `orch board [--host H] [--port P]` | Serve the read-only web board (default `127.0.0.1:4410`). |
@@ -526,9 +531,10 @@ CF-Access-Client-Id / CF-Access-Client-Secret    (when configured)
   "dispatchedBy": "Claude Code", "status": "running", "currentStep": "Coordinating 3 subagents",
   "sessionId": "...", "subagents": [{"id": "w-1", "name": "researcher", "state": "done", "step": "..."}],
   "events": [{"id": "12", "at": "2026-12-19T10:15:03.120Z", "kind": "started", "actor": "claude", "message": "..."}],
-  "metrics": {"elapsedSec": 42.5, "containment": "cgroup", "outputTokens": 1830},
+  "metrics": {"elapsedSec": 42.5, "turnElapsedSec": 42.5, "containment": "cgroup", "outputTokens": 1830},
   "gate": {}, "drillIn": {"command": "claude --resume <session-id>", "label": "Claude TUI"},
-  "at": "2026-12-19T10:15:00.000Z", "heartbeatAt": "...", "endedAt": null, "updatedAt": "..."
+  "at": "2026-12-19T10:15:00.000Z", "startedAt": "2026-12-19T10:15:00.000Z",
+  "turnStartedAt": "2026-12-19T10:15:00.000Z", "heartbeatAt": "...", "endedAt": null, "updatedAt": "..."
 }
 
 // usage
@@ -578,6 +584,34 @@ journalctl --user -u orch-usage.service -n 20 --no-pager
 ```
 
 The units expect `orch` on `PATH` (for example `~/.local/bin` from pipx) and a configured webhook.
+
+### Automatic stale-run reaper (`orch reap`) and event wakeup (`orch watch-events`)
+
+`orch reap` scans active runs owned by the local host (`running`, `queued`, `starting`, `pending`), skips
+runs inside the startup grace window (`--grace-sec`, default 30s) or active heartbeat window
+(`--heartbeat-grace-sec`, default 120s), and checks whether each run's systemd user scope or PID is still
+alive. Dead local runs are atomically marked `failed`, recorded with a `reaped` event, and pushed to the
+configured status webhook only when `auto_push` permits it (unless `--no-push` or `--dry-run`). Active runs
+owned by other hosts are never mutated; when their heartbeat age exceeds `--stale-sec` (default 3600s) they
+are reported as `remote-stale`.
+
+```bash
+orch reap --dry-run                              # preview without modifying runs
+orch reap --json                                 # structured report
+mkdir -p ~/.config/systemd/user
+cp systemd/orch-reap.service systemd/orch-reap.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now orch-reap.timer    # every 5 minutes
+```
+
+`orch watch-events` lets a coordinator wait for run completions (`run_ended`, read-only against `state.db`)
+or new non-hidden, non-underscore files in watched directories (`file_ready`) without burning polling turns:
+
+```bash
+orch watch-events --run-id <run-id> --timeout 600 --json
+orch watch-events --all-runs --watch-dir ./outbox --state-file ./watch-state.json --once --json
+orch watch-events --all-runs --watch-dir ./outbox --interval 5 --stream
+```
 
 ## Platform support
 

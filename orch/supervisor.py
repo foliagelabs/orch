@@ -304,16 +304,21 @@ def run_worker_from_spec(
     last_push = 0.0
     auto_push = bool(spec.get("auto_push"))
 
-    store.update_run(
-        run_id,
-        status="running",
-        current_step="Launching agent" if not session_id else "Applying steering message",
-        scope_unit=scope_unit if prefix else "",
-        heartbeat_at=utc_now(),
-        ended_at="",
-        error="",
-        metrics=metrics,
-    )
+    now_iso = utc_now()
+    start_updates: dict[str, Any] = {
+        "status": "running",
+        "current_step": "Launching agent" if not session_id else "Applying steering message",
+        "scope_unit": scope_unit if prefix else "",
+        "pid": None,
+        "pgid": None,
+        "heartbeat_at": now_iso,
+        "ended_at": "",
+        "error": "",
+        "metrics": metrics,
+    }
+    if prompt_override is not None:
+        start_updates["turn_started_at"] = now_iso
+    store.update_run(run_id, **start_updates)
     if auto_push:
         push_run_best_effort(store, run_id)
         last_push = start_mono

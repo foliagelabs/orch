@@ -17,6 +17,17 @@ All notable changes to this project are documented in this file. The format foll
   example in the README, and an `orch doctor` line that says whether readings can be taken.
 - `orch steer --title "<new title>"`, and an optional `title` in the `orch_steer` MCP tool, give the run a new
   title. An event records the change.
+- `orch reap` scans local active runs (`running`, `queued`, `starting`, `pending`), atomically marks dead
+  local runs `failed` (protecting fresh heartbeats and startup grace windows), pushes updates only when
+  `auto_push` allows it (unless `--no-push` or `--dry-run`), and reports stale remote-host runs as
+  `remote-stale` without mutating them. Includes `systemd/orch-reap.service` and `systemd/orch-reap.timer`
+  (every 5 minutes).
+- `turn_started_at` on `runs` (migration-safe backfill on older stores, updated on every `orch steer`),
+  serialized as `turnStartedAt` and `metrics.turnElapsedSec` while active, with turn and total span shown
+  in `orch status` (for example `6m (span 21h)`).
+- `orch watch-events` provides read-only `run_ended` transitions from `state.db` and `file_ready` directory
+  watch events, with `--run-id`, `--all-runs`, `--watch-dir`, `--state-file`, `--interval`, `--timeout`,
+  `--once`, `--stream`, and `--json`.
 
 ### Changed
 
