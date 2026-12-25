@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from http.client import HTTPException
 import json
 from pathlib import Path
@@ -15,18 +16,51 @@ import time
 from . import __version__
 from .board import create_server, is_loopback_host
 from .clients import PROVIDERS, REAL_PROVIDERS, preflight
-from .config import ConfigError, config_path, setting, starter_config, tilde, write_starter_config
+from .config import ConfigError, config_path, data_dir, setting, starter_config, tilde, write_starter_config
 from .doctor import format_checks, run_checks, summarize
 from .machine import COLLECTION as MACHINE_COLLECTION
 from .machine import DEFAULT_INTERVAL_SEC, SEND_TIMEOUT_SEC, build_report, current_reading, format_reading
 from .mcp_server import serve_stdio
 from .prune import DEFAULT_OLDER_THAN_DAYS, format_report, parse_statuses, prune_workspaces
 from .push import push_to_dashboard, push_usage_to_dashboard
-from .store import Store
+from .reap import DEFAULT_GRACE_SEC, DEFAULT_HEARTBEAT_GRACE_SEC, DEFAULT_STALE_SEC, format_reap_report, reap_runs
+from .store import Store, parse_utc
 from .supervisor import cancel_run, dispatch_background, steer_run, verify_run
 from .usage_sync import sync_usage_to_dashboard
+from .watch_events import DEFAULT_INTERVAL_SEC as WATCH_INTERVAL_SEC
+from .watch_events import watch_events
 from .webhook import InsecureWebhook, WebhookNotConfigured, post_batch, resolve_webhook
 from .workspace import inspect_workspace
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m"
+    if total < 86400:
+        return f"{total // 3600}h"
+    days = total // 86400
+    hours = (total % 86400) // 3600
+    return f"{days}d{hours}h" if hours else f"{days}d"
+
+
+def _format_run_elapsed(run_doc: dict) -> str:
+    metrics = run_doc.get("metrics") or {}
+    span_sec = float(metrics.get("elapsedSec", 0))
+    started_at = run_doc.get("startedAt") or run_doc.get("at") or ""
+    turn_started_at = run_doc.get("turnStartedAt") or ""
+    if turn_started_at and started_at and turn_started_at != started_at:
+        turn_sec = metrics.get("turnElapsedSec")
+        if turn_sec is None:
+            turn_dt = parse_utc(turn_started_at)
+            end_dt = parse_utc(run_doc.get("endedAt") or "") or datetime.now(timezone.utc)
+            if turn_dt is not None:
+                turn_sec = max(0.0, (end_dt - turn_dt).total_seconds())
+        if turn_sec is not None:
+            return f"{_format_duration(float(turn_sec))} (span {_format_duration(span_sec)})"
+    return _format_duration(span_sec)
 
 
 def render_terminal_table(snapshot: dict) -> str:
@@ -47,7 +81,7 @@ def render_terminal_table(snapshot: dict) -> str:
         lines.append(f"\n@{grp['operator']} · {grp['host']}{tag}  ({grp['activeCount']} active)")
         lines.append("-" * 92)
         for r in grp["runs"]:
-            elapsed = f"{int(r['metrics'].get('elapsedSec', 0))}s"
+            elapsed = _format_run_elapsed(r)
             gate = f" gate:{r['gate']['status']}" if r.get("gate", {}).get("status") else ""
             lines.append(
                 f"  [{r['status']:<9}] {r['provider']:<7} {r['mode']:<5}  {r['repo']:<14}  "
@@ -150,6 +184,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_watch = sub.add_parser("watch", help="Live terminal monitor for agents & swarms")
     p_watch.add_argument("--interval", type=float, default=1.5)
+
+    p_wev = sub.add_parser("watch-events", help="Event-driven wakeup on run completion or new watch-dir files")
+    p_wev.add_argument("--run-id", dest="run_ids", action="append", default=[], help="Watch a specific run id (repeatable)")
+    p_wev.add_argument("--all-runs", action="store_true", help="Watch all runs in state.db read-only for terminal transitions")
+    p_wev.add_argument("--state-file", help="Optional JSON file to persist seen (run_id, ended_at) and file keys")
+    p_wev.add_argument("--watch-dir", dest="watch_dirs", action="append", default=[], help="Watch a directory for new files (repeatable)")
+    p_wev.add_argument("--interval", type=float, default=WATCH_INTERVAL_SEC, help=f"Check interval in seconds (default: {WATCH_INTERVAL_SEC:g})")
+    p_wev.add_argument("--timeout", type=float, default=None, help="Optional timeout in seconds")
+    p_wev.add_argument("--once", action="store_true", help="Check once and exit 0 with events or exit 1 if none")
+    p_wev.add_argument("--stream", action="store_true", help="Emit JSONL continuously instead of exiting on first batch")
+    p_wev.add_argument("--json", action="store_true", help="Emit events as a JSON array (or JSONL with --stream)")
+
+    p_reap = sub.add_parser("reap", help="Mark dead local-host active runs failed and report stale remote runs")
+    p_reap.add_argument("--dry-run", action="store_true", help="Show what would be reaped without modifying state")
+    p_reap.add_argument("--json", action="store_true", help="Print structured JSON report")
+    p_reap.add_argument(
+        "--grace-sec",
+        type=float,
+        default=DEFAULT_GRACE_SEC,
+        help=f"Skip freshly-spawned runs younger than this many seconds (default: {DEFAULT_GRACE_SEC:g})",
+    )
+    p_reap.add_argument(
+        "--heartbeat-grace-sec",
+        type=float,
+        default=DEFAULT_HEARTBEAT_GRACE_SEC,
+        help=f"Protect local runs whose heartbeat is newer than this many seconds (default: {DEFAULT_HEARTBEAT_GRACE_SEC:g})",
+    )
+    p_reap.add_argument(
+        "--stale-sec",
+        type=float,
+        default=DEFAULT_STALE_SEC,
+        help=f"Flag remote-host active runs older than this many seconds as remote-stale (default: {DEFAULT_STALE_SEC:g})",
+    )
+    p_reap.add_argument("--no-push", action="store_true", help="Do not push reaped run updates to the status webhook")
 
     p_ins = sub.add_parser("inspect", help="Inspect a run's summary, git diffstat, and events")
     p_ins.add_argument("run_id")
@@ -305,6 +373,9 @@ def _run(args: argparse.Namespace) -> int:
     if args.cmd == "report-machine":
         return _report_machine(args)
 
+    if args.cmd == "watch-events":
+        return _watch_events(args)
+
     store = Store()
 
     if args.cmd == "dispatch":
@@ -391,6 +462,20 @@ def _run(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2) if args.json else format_report(report))
         return 0
 
+    if args.cmd == "reap":
+        report = reap_runs(
+            store,
+            grace_sec=args.grace_sec,
+            heartbeat_grace_sec=args.heartbeat_grace_sec,
+            stale_sec=args.stale_sec,
+            dry_run=args.dry_run,
+            no_push=args.no_push,
+        )
+        if report.get("pushError"):
+            print(f"orch: reap webhook push failed: {report['pushError']}", file=sys.stderr)
+        print(json.dumps(report, indent=2) if args.json else format_reap_report(report))
+        return 0
+
     if args.cmd == "open":
         run = store.get_run(args.run_id)
         if not run:
@@ -468,6 +553,54 @@ def _run(args: argparse.Namespace) -> int:
         return _sync_usage(store, args)
 
     return 1
+
+
+def _watch_events(args: argparse.Namespace) -> int:
+    db_path = data_dir() / "state.db"
+    if args.stream:
+        def _emit(event: dict) -> None:
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+
+        events, interrupted = watch_events(
+            db_path=db_path,
+            run_ids=args.run_ids,
+            all_runs=args.all_runs,
+            watch_dirs=args.watch_dirs,
+            state_file=args.state_file,
+            interval=args.interval,
+            timeout=args.timeout,
+            once=args.once,
+            stream=True,
+            on_event=_emit,
+        )
+        if args.once and not events and not interrupted:
+            return 1
+        return 0
+
+    def _emit_batch(batch: list[dict]) -> None:
+        if args.json:
+            print(json.dumps(batch, indent=2, ensure_ascii=False), flush=True)
+        else:
+            for ev in batch:
+                print(json.dumps(ev, ensure_ascii=False), flush=True)
+
+    events, interrupted = watch_events(
+        db_path=db_path,
+        run_ids=args.run_ids,
+        all_runs=args.all_runs,
+        watch_dirs=args.watch_dirs,
+        state_file=args.state_file,
+        interval=args.interval,
+        timeout=args.timeout,
+        once=args.once,
+        stream=False,
+        on_batch=_emit_batch,
+    )
+    if interrupted and not events:
+        return 0
+    if not events and args.json:
+        print("[]", flush=True)
+    return 0 if events else 1
 
 
 def _report_machine(args: argparse.Namespace) -> int:

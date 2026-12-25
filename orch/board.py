@@ -210,6 +210,9 @@ function renderCard(r, isLocal) {
       <div class="sub-title">Prompt</div>
       <div class="step">${esc(r.prompt)}</div>
     </div>` : '';
+  const elapsedLabel = (m.turnElapsedSec != null && r.turnStartedAt && r.turnStartedAt !== (r.startedAt || r.at))
+    ? `${fmtSec(m.turnElapsedSec)} (span ${fmtSec(m.elapsedSec)})`
+    : fmtSec(m.elapsedSec);
   return `
     <article class="card ${esc(r.status)}">
       <div class="card-top">
@@ -231,7 +234,7 @@ function renderCard(r, isLocal) {
       <div class="step">${esc(r.error || r.currentStep || r.summary || 'Idle')}</div>
       ${renderSubagents(subs)}
       <div class="foot">
-        <span>${fmtSec(m.elapsedSec)}${m.memMax ? ` · cap ${esc(m.memMax)}` : ''}${m.outputTokens ? ` · ${esc(m.outputTokens)} out tok` : ''}</span>
+        <span>${elapsedLabel}${m.memMax ? ` · cap ${esc(m.memMax)}` : ''}${m.outputTokens ? ` · ${esc(m.outputTokens)} out tok` : ''}</span>
         ${drillEl}
       </div>
     </article>

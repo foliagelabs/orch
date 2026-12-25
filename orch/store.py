@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS runs (
     gate_json TEXT NOT NULL DEFAULT '{}',
     drill_in_json TEXT NOT NULL DEFAULT '{}',
     started_at TEXT NOT NULL,
+    turn_started_at TEXT NOT NULL DEFAULT '',
     heartbeat_at TEXT NOT NULL,
     ended_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
@@ -136,6 +137,9 @@ class Store:
                 conn.execute("ALTER TABLE runs ADD COLUMN dispatched_by TEXT NOT NULL DEFAULT ''")
             if "prompt" not in cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN prompt TEXT NOT NULL DEFAULT ''")
+            if "turn_started_at" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN turn_started_at TEXT NOT NULL DEFAULT ''")
+                conn.execute("UPDATE runs SET turn_started_at = started_at WHERE turn_started_at = ''")
             ev_cols = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
             if "target" not in ev_cols:
                 conn.execute("ALTER TABLE events ADD COLUMN target TEXT NOT NULL DEFAULT ''")
@@ -183,8 +187,8 @@ class Store:
                     run_id, doc_id, operator, host, repo, repo_path, workspace_path,
                     branch, title, provider, model, effort, mode, isolation,
                     dispatched_by, prompt, status,
-                    current_step, drill_in_json, metrics_json, started_at, heartbeat_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', 'Preparing workspace', ?, ?, ?, ?, ?)
+                    current_step, drill_in_json, metrics_json, started_at, turn_started_at, heartbeat_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', 'Preparing workspace', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -208,6 +212,7 @@ class Store:
                     now,
                     now,
                     now,
+                    now,
                 ),
             )
             conn.execute(
@@ -228,6 +233,7 @@ class Store:
             "summary",
             "ended_at",
             "heartbeat_at",
+            "turn_started_at",
             "model",
             "effort",
             "dispatched_by",
@@ -274,6 +280,57 @@ class Store:
                 (run_id, at or utc_now(), kind, actor[:80], target[:80], message[:600]),
             )
 
+    def reap_run_if_active(
+        self,
+        run_id: str,
+        *,
+        active_statuses: tuple[str, ...],
+        error: str,
+        now_iso: str,
+    ) -> bool:
+        """Atomically mark a run failed and append a reaped event only if still active."""
+        placeholders = ", ".join("?" for _ in active_statuses)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT subagents_json FROM runs WHERE run_id = ? AND status IN ({placeholders})",
+                (run_id, *active_statuses),
+            ).fetchone()
+            if row is None:
+                return False
+            subs = json.loads(row["subagents_json"] or "[]")
+            updated_subs = [
+                {**sub, "state": "failed", "updatedAt": now_iso} if sub.get("state") == "running" else sub
+                for sub in subs
+            ]
+            cur = conn.execute(
+                f"""
+                UPDATE runs
+                SET status = 'failed',
+                    current_step = ?,
+                    error = ?,
+                    subagents_json = ?,
+                    ended_at = ?,
+                    updated_at = ?
+                WHERE run_id = ? AND status IN ({placeholders})
+                """,
+                (
+                    error,
+                    error,
+                    json.dumps(updated_subs, sort_keys=True),
+                    now_iso,
+                    now_iso,
+                    run_id,
+                    *active_statuses,
+                ),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO events (run_id, at, kind, actor, target, message) VALUES (?, ?, 'reaped', 'orch', '', ?)",
+                (run_id, now_iso, error[:600]),
+            )
+        return True
+
     def _decode(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
@@ -284,6 +341,9 @@ class Store:
         d["drill_in"] = json.loads(d.pop("drill_in_json") or "{}")
         now_dt = datetime.now(timezone.utc)
         started = parse_utc(d["started_at"])
+        turn_started_raw = d.get("turn_started_at") or d["started_at"]
+        d["turn_started_at"] = turn_started_raw
+        turn_started = parse_utc(turn_started_raw)
         ended = parse_utc(d["ended_at"])
         heartbeat = parse_utc(d["heartbeat_at"])
         if started:
@@ -291,6 +351,11 @@ class Store:
             d["elapsed_sec"] = max(0.0, round((ref - started).total_seconds(), 1))
         else:
             d["elapsed_sec"] = 0.0
+        if turn_started:
+            ref = ended or now_dt
+            d["turn_elapsed_sec"] = max(0.0, round((ref - turn_started).total_seconds(), 1))
+        else:
+            d["turn_elapsed_sec"] = d["elapsed_sec"]
         d["stale"] = bool(
             d["status"] in ("starting", "running")
             and heartbeat is not None
@@ -307,6 +372,7 @@ class Store:
         self,
         *,
         status: str | None = None,
+        statuses: tuple[str, ...] | None = None,
         operator: str | None = None,
         host: str | None = None,
         repo: str | None = None,
@@ -317,6 +383,10 @@ class Store:
         if status:
             where.append("status = ?")
             args.append(status)
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            where.append(f"status IN ({placeholders})")
+            args.extend(statuses)
         if operator:
             where.append("operator = ?")
             args.append(operator)
@@ -357,6 +427,10 @@ class Store:
             }
             for ev in raw_events
         ]
+        is_active = run["status"] not in FINISHED_STATUSES and not run.get("ended_at")
+        metrics = {**run["metrics"], "elapsedSec": run["elapsed_sec"]}
+        if is_active:
+            metrics["turnElapsedSec"] = run.get("turn_elapsed_sec", run["elapsed_sec"])
         return {
             "id": run["doc_id"],
             "runId": run["run_id"],
@@ -379,10 +453,12 @@ class Store:
             "sessionId": run["session_id"],
             "subagents": run["subagents"],
             "events": serialized_events,
-            "metrics": {**run["metrics"], "elapsedSec": run["elapsed_sec"]},
+            "metrics": metrics,
             "gate": run["gate"],
             "drillIn": run["drill_in"],
             "at": run["started_at"],
+            "startedAt": run["started_at"],
+            "turnStartedAt": run.get("turn_started_at") or run["started_at"],
             "heartbeatAt": run["heartbeat_at"],
             "endedAt": run["ended_at"] or None,
             "updatedAt": run["updated_at"],
