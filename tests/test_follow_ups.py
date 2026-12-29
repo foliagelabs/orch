@@ -127,12 +127,12 @@ class TestLostFollowUp(FollowUpCase):
             result("The real answer"),
             ["touch", str(finished)],
         )
-        self.assertEqual((run["status"], run["summary"], run["error"]), ("done", "The real answer", ""))
+        self.assertEqual((run["status"], run["summary"], run["error"]), ("done-unverified", "The real answer", ""))
         self.assertTrue(finished.exists(), "the real turn was killed")
 
     def test_both_turns_in_one_write(self) -> None:
         run, _ = self.steer(self.finished_run(), *NOTIFICATION_TURN, INIT, result("The real answer"))
-        self.assertEqual((run["status"], run["summary"]), ("done", "The real answer"))
+        self.assertEqual((run["status"], run["summary"]), ("done-unverified", "The real answer"))
 
     def test_an_older_cli_that_names_no_origin(self) -> None:
         run, _ = self.steer(
@@ -144,7 +144,7 @@ class TestLostFollowUp(FollowUpCase):
             INIT,
             result("The real answer"),
         )
-        self.assertEqual((run["status"], run["summary"]), ("done", "The real answer"))
+        self.assertEqual((run["status"], run["summary"]), ("done-unverified", "The real answer"))
 
     def test_a_notification_after_the_answer_does_not_replace_it(self) -> None:
         run, _ = self.steer(
@@ -156,26 +156,26 @@ class TestLostFollowUp(FollowUpCase):
             said("The dev server stopped."),
             result("The dev server stopped.", origin="task-notification"),
         )
-        self.assertEqual((run["status"], run["summary"]), ("done", "The real answer"))
+        self.assertEqual((run["status"], run["summary"]), ("done-unverified", "The real answer"))
 
     def test_a_subagent_message_after_the_answer_is_not_a_new_turn(self) -> None:
         late = ["emit", {"type": "assistant", "parent_tool_use_id": "t-9", "message": {"content": []}}]
         with mock.patch.object(supervisor, "RESULT_GRACE", 0.5):
             run, _ = self.steer(self.finished_run(), INIT, result("The real answer"), late, LINGER)
-        self.assertEqual((run["status"], run["summary"]), ("done", "The real answer"))
+        self.assertEqual((run["status"], run["summary"]), ("done-unverified", "The real answer"))
 
 
 class TestEndOfTheTurn(FollowUpCase):
     def test_no_delay_when_the_process_ends_by_itself(self) -> None:
         with mock.patch.object(supervisor, "RESULT_GRACE", 20.0):
             run, elapsed = self.steer(self.finished_run(), INIT, result("Done"))
-        self.assertEqual(run["status"], "done")
+        self.assertEqual(run["status"], "done-unverified")
         self.assertLess(elapsed, 8.0)
 
     def test_a_lingering_process_is_ended_after_the_grace_time(self) -> None:
         with mock.patch.object(supervisor, "RESULT_GRACE", 1.0):
             run, elapsed = self.steer(self.finished_run(), INIT, result("Done"), LINGER)
-        self.assertEqual((run["status"], run["summary"]), ("done", "Done"))
+        self.assertEqual((run["status"], run["summary"]), ("done-unverified", "Done"))
         self.assertGreaterEqual(elapsed, 1.0)
         self.assertLess(elapsed, 12.0)
         with self.assertRaises(ProcessLookupError):  # ended and reaped
@@ -189,14 +189,14 @@ class TestEndOfTheTurn(FollowUpCase):
             for provider, steps in (("codex", codex), ("agy", agy)):
                 with self.subTest(provider=provider):
                     run, elapsed = self.steer(self.finished_run(provider, f"app-{provider}"), *steps)
-                    self.assertEqual((run["status"], run["summary"]), ("done", "Done"))
+                    self.assertEqual((run["status"], run["summary"]), ("done-unverified", "Done"))
                     self.assertLess(elapsed, 15.0)
             with self.subTest("first claude turn"), self.fake_cli(INIT, result("Done"), LINGER):
                 run_id = self.finished_run(run_id="app-first")
                 spec = json.loads((self.orch_home / "runs" / run_id / "spec.json").read_text())
                 started = time.monotonic()
                 run = run_worker_from_spec(self.store, spec)
-                self.assertEqual((run["status"], run["summary"]), ("done", "Done"))
+                self.assertEqual((run["status"], run["summary"]), ("done-unverified", "Done"))
                 self.assertLess(time.monotonic() - started, 15.0)
 
     def test_cancel_during_the_grace_time(self) -> None:
@@ -222,7 +222,7 @@ class TestEndOfTheTurn(FollowUpCase):
         with mock.patch.object(supervisor, "RESULT_GRACE", 40.0):
             with self.subTest("the answer is there: it counts, as it always did"):
                 run, elapsed = self.steer(self.finished_run(run_id="app-a", timeout_sec=1), INIT, result("Done"), LINGER)
-                self.assertEqual((run["status"], run["summary"]), ("done", "Done"))
+                self.assertEqual((run["status"], run["summary"]), ("done-unverified", "Done"))
                 self.assertLess(elapsed, 15.0)
             with self.subTest("only the notification was answered"):
                 run, elapsed = self.steer(self.finished_run(run_id="app-b", timeout_sec=1), *NOTIFICATION_TURN, LINGER)
@@ -243,11 +243,11 @@ class TestUnanswered(FollowUpCase):
         self.check("claude", "real-turn-cut-off", "failed", *NOTIFICATION_TURN, INIT)
         self.check("claude", "empty", "failed", INIT, result(""))
         self.check("claude", "text-of-the-cli", "failed", INIT, said("Nothing to do.", "<synthetic>"), result(""))
-        self.check("claude", "short", "done", INIT, result("OK"))
-        self.check("claude", "only-tool", "done", INIT, used_tool(), result(""))
+        self.check("claude", "short", "done-unverified", INIT, result("OK"))
+        self.check("claude", "only-tool", "done-unverified", INIT, used_tool(), result(""))
         late = [INIT, result("The dev server stopped.", origin="task-notification")]
-        self.check("claude", "only-tool-then-notification", "done", INIT, used_tool(), result(""), *late)
-        self.check("claude", "no-event-before-the-answer", "done", *NOTIFICATION_TURN, result("OK"))
+        self.check("claude", "only-tool-then-notification", "done-unverified", INIT, used_tool(), result(""), *late)
+        self.check("claude", "no-event-before-the-answer", "done-unverified", *NOTIFICATION_TURN, result("OK"))
 
     def test_claude_that_lingers_without_an_answer(self) -> None:
         with mock.patch.object(supervisor, "MESSAGE_GRACE", 0.5):
@@ -260,8 +260,8 @@ class TestUnanswered(FollowUpCase):
         end = ["emit", {"type": "turn.completed"}]
         self.check("codex", "empty", "failed", end)
         self.check("codex", "only-reasoning", "failed", item(type="reasoning", text="Hm"), end)
-        self.check("codex", "short", "done", item(type="agent_message", text="OK"), end)
-        self.check("codex", "only-command", "done", item(type="command_execution", command="true"), end)
+        self.check("codex", "short", "done-unverified", item(type="agent_message", text="OK"), end)
+        self.check("codex", "only-command", "done-unverified", item(type="command_execution", command="true"), end)
 
     def test_agy(self) -> None:
         def end(text: str) -> list:
@@ -269,8 +269,8 @@ class TestUnanswered(FollowUpCase):
 
         tool = ["emit", {"event": "step_update", "step_update": {"tool_name": "run_command", "state": "DONE"}}]
         self.check("agy", "empty", "failed", end(""))
-        self.check("agy", "short", "done", end("OK"))
-        self.check("agy", "only-tool", "done", tool, end(""))
+        self.check("agy", "short", "done-unverified", end("OK"))
+        self.check("agy", "only-tool", "done-unverified", tool, end(""))
 
     def test_an_error_keeps_its_own_words(self) -> None:
         run, _ = self.steer(self.finished_run(), INIT, result("usage limit reached", ok=False))
@@ -280,7 +280,7 @@ class TestUnanswered(FollowUpCase):
         run_id = self.finished_run()
         spec = json.loads(Path(self.orch_home / "runs" / run_id / "spec.json").read_text())
         with self.fake_cli(INIT, result("")):
-            self.assertEqual(run_worker_from_spec(self.store, spec)["status"], "done")
+            self.assertEqual(run_worker_from_spec(self.store, spec)["status"], "done-unverified")
 
 
 class TestReporting(FollowUpCase):
@@ -354,7 +354,7 @@ class TestTitle(FollowUpCase):
         return [e["message"] for e in self.store.list_events(run_id) if e["kind"] == "title"]
 
     def check_changed(self, run_id: str, doc: dict[str, Any]) -> None:
-        self.assertEqual((doc["title"], doc["status"]), ("Parser fuzzing", "done"))
+        self.assertEqual((doc["title"], doc["status"]), ("Parser fuzzing", "done-unverified"))
         run = self.store.get_run(run_id)
         assert run is not None
         self.assertEqual(run["title"], "Parser fuzzing")

@@ -20,9 +20,53 @@ import stat
 import subprocess
 from typing import Any
 
+from .config import ConfigError, expand_path, load_config
 from .store import ACTIVE_STATUSES, FINISHED_STATUSES, Store, parse_utc
 
 DEFAULT_OLDER_THAN_DAYS = 7.0
+KEEP_REASON = "protected by keep list"
+
+
+def keep_patterns(text: str) -> set[str]:
+    """One workspace name or fragment per line. Ignore notes and comments."""
+    patterns = set()
+    for line in text.splitlines():
+        fields = line.partition("#")[0].split()
+        if fields:
+            pattern = fields[0]
+            if "/" in pattern or "*" in pattern.strip("*") or "**" in pattern:
+                raise ValueError("Invalid workspace pattern in keep file")
+            patterns.add(pattern)
+    return patterns
+
+
+def kept(name: str, patterns: set[str]) -> bool:
+    for pattern in patterns:
+        if pattern.startswith("*") and pattern.endswith("*"):
+            if pattern.strip("*") in name:
+                return True
+        elif pattern.startswith("*"):
+            if name.endswith(pattern[1:]):
+                return True
+        elif pattern.endswith("*"):
+            if name.startswith(pattern[:-1]):
+                return True
+        elif name.startswith(pattern) or name.endswith(pattern):
+            return True
+    return False
+
+
+def configured_keeps() -> set[str]:
+    patterns: set[str] = set()
+    for raw in load_config().get("keep_files", []):
+        path = expand_path(raw)
+        try:
+            if not path.is_file():
+                raise ConfigError(f"Missing or invalid keep file: {path}")
+            patterns.update(keep_patterns(path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeError) as exc:
+            raise ConfigError(f"Cannot read keep file: {path}") from exc
+    return patterns
 
 
 def parse_statuses(raw: str | None) -> tuple[str, ...]:
@@ -110,6 +154,7 @@ def prune_workspaces(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Plan (and unless ``dry_run``, execute) workspace deletion. ``older_than_days=None`` = any age."""
+    patterns = configured_keeps()  # Read every file before considering any deletion.
     workspaces_dir = (store.root / "workspaces").resolve()
     now_dt = now or datetime.now(timezone.utc)
     cutoff = None if older_than_days is None else now_dt - timedelta(days=max(0.0, older_than_days))
@@ -124,12 +169,18 @@ def prune_workspaces(
         if not ws.resolve().is_relative_to(workspaces_dir):
             skipped.append({"runId": ws.name, "reason": "resolves outside the store; refusing"})
             continue
+        if kept(ws.name, patterns):
+            skipped.append({"runId": ws.name, "reason": KEEP_REASON})
+            continue
         run = store.get_run(ws.name)
         if run is None:
             skipped.append({"runId": ws.name, "reason": "no run record (orphan); inspect and delete manually"})
             continue
         status = run["status"]
         item: dict[str, Any] = {"runId": ws.name, "status": status, "repo": run["repo"]}
+        if run.get("gate", {}).get("status") == "running":
+            skipped.append({**item, "reason": "verification in progress"})
+            continue
         if status in ACTIVE_STATUSES:
             skipped.append({**item, "reason": f"run is active; cancel it first (orch cancel {ws.name})"})
             continue

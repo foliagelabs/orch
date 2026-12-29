@@ -208,7 +208,7 @@ class TestTurnStartedAt(HermeticTestCase):
         ):
             updated = steer_run(store, run_id, "Fix remaining edge case")
 
-        self.assertEqual(updated["status"], "done")
+        self.assertEqual(updated["status"], "done-unverified")
         self.assertEqual(updated["started_at"], old_start)
         self.assertNotEqual(updated["turn_started_at"], old_start)
         self.assertGreater(updated["turn_started_at"], old_start)

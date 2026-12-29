@@ -254,7 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OLDER_THAN_DAYS,
         help=f"Only runs that finished at least this long ago (default: {DEFAULT_OLDER_THAN_DAYS:g})",
     )
-    p_prune.add_argument("--status", help="Comma list of done,failed,cancelled,deadline (default: all four)")
+    p_prune.add_argument("--status", help="Comma list of done,done-unverified,failed,cancelled,deadline (default: all)")
     p_prune.add_argument("--all-finished", action="store_true", help="Ignore age: every finished run qualifies")
     p_prune.add_argument("--dry-run", action="store_true", help="Show what would be deleted")
     p_prune.add_argument("--force", action="store_true", help="Also delete workspaces with uncommitted or unpushed work")

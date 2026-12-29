@@ -53,7 +53,7 @@ class TestWatchEvents(HermeticTestCase):
 
         def finish_later() -> None:
             time.sleep(0.12)
-            store.update_run("app-active-1", status="done", ended_at=utc_now(), summary="finished work")
+            store.update_run("app-active-1", status="done-unverified", ended_at=utc_now(), summary="finished work")
 
         # --all-runs without --state-file ignores old finished runs and wakes on the new transition.
         t = threading.Thread(target=finish_later)
@@ -69,7 +69,7 @@ class TestWatchEvents(HermeticTestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["type"], "run_ended")
         self.assertEqual(events[0]["runId"], "app-active-1")
-        self.assertEqual(events[0]["status"], "done")
+        self.assertEqual(events[0]["status"], "done-unverified")
         self.assertEqual(events[0]["summary"], "finished work")
 
         # Explicitly naming an already-finished --run-id returns immediately (no race condition).

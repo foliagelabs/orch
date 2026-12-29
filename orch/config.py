@@ -139,6 +139,15 @@ def _validate(cfg: dict[str, Any], path: Path) -> dict[str, Any]:
             raise bad(f'"{key}" must be a string')
     if "auto_push" in clean and not isinstance(clean["auto_push"], bool):
         raise bad('"auto_push" must be true or false')
+    files = clean.get("keep_files", [])
+    if not isinstance(files, list) or not all(isinstance(f, str) and f.strip() for f in files):
+        raise bad('"keep_files" must be a list of file paths')
+    for name in files:
+        try:
+            if not expand_path(name).is_absolute():
+                raise bad('"keep_files" paths must be absolute or start with "~"')
+        except RuntimeError as exc:
+            raise bad('Cannot expand a "keep_files" path') from exc
     roots = clean.get("include_roots")
     if roots is not None and not (isinstance(roots, list) and all(isinstance(r, str) for r in roots)):
         raise bad('"include_roots" must be a list of directory paths')
@@ -259,6 +268,8 @@ def starter_config(
             "labelled by repo name. Non-empty = only projects under these directories (plus orch runs)."
         ),
         "include_roots": [],
+        "//keep_files": "Workspace keep lists for prune. Use absolute paths or paths starting with ~.",
+        "keep_files": [],
         "//project_map": 'Optional path-prefix -> label overrides for usage rows, e.g. {"~/code/monorepo": "mono"}.',
         "project_map": {},
     }

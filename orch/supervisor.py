@@ -27,9 +27,9 @@ from typing import Any
 from . import guard
 from .clients import EventTracker, build_command, classify_error, drill_in_info, resolve_provider, resolve_selection
 from .config import load_config, setting_bool
-from .push import push_run_best_effort, push_usage_best_effort
+from .push import push_run_best_effort, push_usage_best_effort, should_push_run
 from .store import ACTIVE_STATUSES, Store, make_run_id, sanitize_id, utc_now
-from .workspace import build_gate_lock, prepare_workspace, resolve_repo_path
+from .workspace import build_gate_lock, prepare_workspace, resolve_repo_path, workspace_head
 
 # After a result in a resumed Claude Code session: how long to wait quietly for one more turn.
 RESULT_GRACE = 3.0
@@ -315,6 +315,7 @@ def run_worker_from_spec(
     now_iso = utc_now()
     start_updates: dict[str, Any] = {
         "status": "running",
+        "gate": {},
         "current_step": "Launching agent" if not session_id else "Applying steering message",
         "scope_unit": scope_unit if prefix else "",
         "pid": None,
@@ -499,6 +500,8 @@ def run_worker_from_spec(
             item["updatedAt"] = utc_now()
         final_subagents.append(item)
 
+    if status == "done":
+        status = "done-unverified"
     flush_events()
     merged_metrics = {**metrics, **tracker.metrics, "exitStatus": proc.returncode}
     final = store.update_run(
@@ -590,47 +593,43 @@ def steer_run(
 
 
 def verify_run(store: Store, run_id: str, command: list[str] | None = None, slots: int = 1) -> dict[str, Any]:
-    """Run repo tools/gate.sh (or a custom check) under the local build semaphore."""
-    run = store.get_run(run_id)
-    if not run:
-        raise ValueError(f"Unknown run_id: {run_id}")
-    workspace = Path(run["workspace_path"])
-    if not workspace.is_dir():
-        raise ValueError(f"Workspace missing: {workspace}")
-
-    gate_cmd = command
-    if not gate_cmd:
-        gate_script = workspace / "tools" / "gate.sh"
-        if gate_script.is_file():
-            gate_cmd = ["sh", "tools/gate.sh"]
-        else:
-            gate_cmd = ["git", "status", "--short"]
-
-    store.update_run(run_id, gate={"status": "running", "command": " ".join(gate_cmd), "checkedAt": utc_now()})
-    store.add_event(run_id, "gate", f"Running verification: {' '.join(gate_cmd)}", actor="verifier")
-
-    started = time.monotonic()
+    """Verify a finished turn at a stable Git HEAD under the build semaphore."""
     with build_gate_lock(store.root, slots=slots):
-        proc = subprocess.run(
-            gate_cmd,
-            cwd=workspace,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=1800,
-        )
-    elapsed = round(time.monotonic() - started, 2)
-    tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()[-8:]
-    result = {
-        "status": "pass" if proc.returncode == 0 else "fail",
-        "exitCode": proc.returncode,
-        "command": " ".join(gate_cmd),
-        "seconds": elapsed,
-        "summary": "\n".join(tail)[:800],
-        "checkedAt": utc_now(),
-    }
-    store.update_run(run_id, gate=result)
-    store.add_event(run_id, "gate", f"Gate {result['status']} ({elapsed}s)", actor="verifier")
+        run = store.get_run(run_id)
+        if not run:
+            raise ValueError(f"Unknown run_id: {run_id}")
+        workspace = Path(run["workspace_path"])
+        if not workspace.is_dir():
+            raise ValueError(f"Workspace missing: {workspace}")
+        if not command and not (workspace / "tools/gate.sh").is_file():
+            raise ValueError("Missing tools/gate.sh. Supply a verification --command.")
+        gate_cmd = command or ["sh", "tools/gate.sh"]
+        head = workspace_head(workspace)
+        if not head:
+            raise ValueError("Cannot verify a workspace without a Git HEAD")
+        gate = {"status": "running", "command": " ".join(gate_cmd), "checkedAt": utc_now(), "head": head}
+        store.record_gate(run, gate)
+        checking = store.get_run(run_id)
+        if not checking or checking["gate"] != gate:
+            raise ValueError("Run changed before verification")
+        store.add_event(run_id, "gate", f"Running verification at {head}", actor="verifier")
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(gate_cmd, cwd=workspace, capture_output=True, text=True,
+                                  errors="replace", check=False, timeout=1800)
+            code = proc.returncode
+            summary = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-8:])[:800]
+            if workspace_head(workspace) != head:
+                code, summary = 1, "Workspace HEAD changed during verification"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            code, summary = 1, f"Verification failed ({type(exc).__name__})"
+        elapsed = round(time.monotonic() - started, 2)
+        result = {**gate, "status": "pass" if code == 0 else "fail", "exitCode": code,
+                  "seconds": elapsed, "summary": summary, "checkedAt": utc_now()}
+        store.record_gate(checking, result)
+        store.add_event(run_id, "gate", f"Gate {result['status']} ({elapsed}s)", actor="verifier")
+    if should_push_run(store, run_id, default_auto_push=setting_bool("auto_push")):
+        push_run_best_effort(store, run_id)
     return result
 
 

@@ -124,6 +124,18 @@ def prepare_workspace(
     return dest, target_branch
 
 
+def workspace_head(workspace: Path) -> str:
+    """Full commit id. Never fall through to a parent repository."""
+    if not (workspace / ".git").exists():
+        return ""
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=workspace,
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 def inspect_workspace(workspace_path: Path) -> dict[str, object]:
     """Return branch, short status, diffstat, and recent commits for a task workspace."""
     if not workspace_path.is_dir():

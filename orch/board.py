@@ -80,7 +80,7 @@ BOARD_HTML = """<!doctype html>
   .pill.cancelled { color: var(--muted); background: rgba(134,143,158,.15); }
   .pill.swarm { color: var(--purple); background: var(--purple-bg); }
   .pill.solo { color: var(--ink-2); background: rgba(134,143,158,.14); }
-  .pill.provider { color: var(--amber); background: var(--amber-bg); }
+  .pill.done-unverified, .pill.provider { color: var(--amber); background: var(--amber-bg); }
   .meta { font-family: var(--mono); font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; }
   .step { font-size: 13.5px; color: var(--ink-2); background: rgba(127,127,127,.07); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere; }
   .subagents { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }

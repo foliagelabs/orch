@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from http.client import HTTPException
-import json
 import os
 from pathlib import Path
 import shutil
@@ -29,6 +28,7 @@ from typing import Any
 
 from . import guard
 from .config import setting_bool
+from .push import should_push_run
 from .store import STALE_SECONDS, Store, default_host, parse_utc
 from .webhook import InsecureWebhook, WebhookNotConfigured, post_batch, resolve_webhook
 
@@ -111,24 +111,6 @@ def _heartbeat_time(run: dict[str, Any]) -> datetime | None:
         if dt is not None:
             return dt
     return None
-
-
-def _should_push_run(store: Store, run_id: str, *, default_auto_push: bool) -> bool:
-    """Respect per-run spec auto_push choice and global auto_push setting (fail closed)."""
-    spec_path = store.root / "runs" / run_id / "spec.json"
-    if not spec_path.is_file():
-        return default_auto_push
-    try:
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(spec, dict):
-        return False
-    if spec.get("auto_push_explicit"):
-        return bool(spec.get("auto_push"))
-    if "auto_push_explicit" not in spec and bool(spec.get("auto_push")):
-        return True
-    return default_auto_push
 
 
 def _is_local_run_alive(
@@ -291,7 +273,7 @@ def reap_runs(
     if reaped_ids and not dry_run and not no_push:
         default_auto_push = setting_bool("auto_push", default=False)
         pushable_ids = [
-            rid for rid in reaped_ids if _should_push_run(store, rid, default_auto_push=default_auto_push)
+            rid for rid in reaped_ids if should_push_run(store, rid, default_auto_push=default_auto_push)
         ]
         if pushable_ids:
             try:

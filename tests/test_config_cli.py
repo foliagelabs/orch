@@ -318,14 +318,16 @@ class TestOfflineFirstCli(HermeticTestCase):
         )
         self.assertEqual(code, 0, err)
         doc = json.loads(out)
-        self.assertEqual((doc["provider"], doc["status"]), ("claude", "done"))
+        self.assertEqual((doc["provider"], doc["status"]), ("claude", "done-unverified"))
+        self.assertIn("done-unverified", run_cli("status")[1])
+        self.assertEqual(json.loads(run_cli("inspect", doc["runId"])[1])["run"]["status"], "done-unverified")
         code, _, err = run_cli("cancel", doc["runId"])
         self.assertEqual(code, 1)
         self.assertIn("already finished", err)
         code, _, err = run_cli("inspect", "no-such-run")
         self.assertEqual(code, 1)
         self.assertIn("Unknown run_id", err)
-        self.assertEqual(Store(self.orch_home).get_run(doc["runId"])["status"], "done")  # type: ignore[index]
+        self.assertEqual(Store(self.orch_home).get_run(doc["runId"])["status"], "done-unverified")  # type: ignore[index]
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import json
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +159,24 @@ def push_usage_best_effort(store: Store) -> bool:
         return True
     except Exception:
         return False
+
+
+def should_push_run(store: Store, run_id: str, *, default_auto_push: bool) -> bool:
+    """Respect per-run spec auto_push choice and global auto_push setting (fail closed)."""
+    spec_path = store.root / "runs" / run_id / "spec.json"
+    if not spec_path.is_file():
+        return default_auto_push
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("auto_push_explicit"):
+        return bool(spec.get("auto_push"))
+    if "auto_push_explicit" not in spec and bool(spec.get("auto_push")):
+        return True
+    return default_auto_push
 
 
 def push_run_best_effort(

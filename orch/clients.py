@@ -32,6 +32,8 @@ DEFAULT_MODELS = {
     "mock": "mock-swarm-v1",
 }
 
+AGY_VARIANT = re.compile(r"-(low|medium|high|xhigh|minimal|max)$")
+
 DEFAULT_EFFORT = {
     "codex": {"solo": "high", "swarm": "max"},
     "claude": {"solo": "high", "swarm": "max"},
@@ -67,6 +69,15 @@ def resolve_selection(
     configured = (load_config().get("models") or {}).get(provider)
     chosen_model = model or configured or DEFAULT_MODELS[provider]
     chosen_effort = effort or DEFAULT_EFFORT[provider][mode]
+    if provider == "agy":
+        # Effort-specific model IDs already select the reasoning level.
+        if not model and not configured:
+            chosen_model = AGY_VARIANT.sub("", chosen_model) + "-" + chosen_effort
+        variant = AGY_VARIANT.search(chosen_model)
+        if variant:
+            if effort and effort != variant[1]:
+                raise ValueError("agy model variant conflicts with --effort")
+            chosen_effort = variant[1]
     return chosen_model, chosen_effort
 
 
@@ -195,13 +206,13 @@ def build_command(
         "agy",
         "--model",
         chosen_model,
-        "--effort",
-        chosen_effort,
         "--settings",
         json.dumps(settings),
         "--output-format",
         "stream-json",
     ]
+    if not AGY_VARIANT.search(chosen_model):
+        argv.extend(["--effort", chosen_effort])
     if yolo:
         argv.append("--dangerously-skip-permissions")
     else:
@@ -263,6 +274,7 @@ def classify_error(message: Any) -> str | None:
     for label, pattern in (
         ("quota", r"quota|credit balance|usage limit|rate.limit|429"),
         ("authentication", r"authenticat|log.?in|unauthorized|401|403"),
+        ("invalid model selection", r"invalid model selection|conflicts with --effort"),
         ("model unavailable", r"unsupported model|model not found|not support.*effort"),
         ("network", r"network|connect|dns|timeout|proxy|certificate|socket"),
         ("configuration", r"unknown option|unknown flag|configuration|invalid argument"),
@@ -721,7 +733,7 @@ class EventTracker:
             self.current_step = "Completed" if ok else "Failed"
             self.result = "done" if ok else "failed"
             if not ok:
-                self.problem = classify_error(r.get("error") or self.final_text) or "agy failure"
+                self.problem = classify_error(r.get("error") or self.final_text) or self.problem or "agy failure"
 
 
 def preflight(provider: str) -> dict[str, Any]:
