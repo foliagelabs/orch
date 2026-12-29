@@ -13,48 +13,26 @@ import re
 import subprocess
 import sys
 from typing import Iterator
+import unicodedata
 import uuid
 
-from .config import expand_path, load_config, workspace_root
+from .config import config_dir, expand_path, load_config, workspace_root
 from .store import FINISHED_STATUSES, Store, sanitize_id, utc_now
 from .webhook import env_file_path, post_need, resolve_webhook
 
-# Rev 2.2. Replacing both the lock and its self-reported signatures must fail too.
 PLAN = "REMEDIATION-PLAN-2026-12-29.md"
-SEAL = (
-    "04602ee36157d51af59b6ea2adc980ebc174ba11d7b5d1526f95021c74ab13b6",
-    "ace15778f640ad8f294c6769dcf3381254081a64c2fa9ab5d5f5b780ddcf6a67",
-)
 RECIPE = (
     'SHA-256 of UTF-8 JSON with sort_keys=True, separators=(",", ":"), ensure_ascii=False of object '
     '{"decision5bDeadlineUtc": lock["decision5bDeadlineUtc"], "grandfatheredRuns": lock["grandfatheredRuns"], '
     '"items": [{k: v for k, v in it.items() if k not in ("status", "receipt")} for it in lock["items"]], '
     '"signedParallelExceptions": lock["signedParallelExceptions"]}'
 )
-SIGNERS = {"orgLead", "plantsLead", "codexAstra63", "claudeGovernance"}
-PARAGRAPH = (
-    'Nothing borrowed, nothing made up. Show a species only if its shape, leaves, '
-    'bark, leaf colour, season and size are all its own, each with a measured, '
-    'fitted or cited origin. No donor, no relative, no generic scan, no fallback, '
-    'also not for now. Missing means empty or the "in the works" marker, and '
-    '"unknown" in the data. New work is written in World\'s own code and tried at a '
-    'real place there; there are no separate Labs. Say "in World" only with a dated '
-    'picture pair. Snow, water and sound only from the place itself. Sand, soil '
-    'and rock from the place itself, or a scan of the same material that is proven '
-    'to match photographs and measurements of that place, recorded as "matched"; '
-    'similar is not a match. Clouds are grown by our simulation, never '
-    'pictures. Delete nothing that draws something before World draws it at least as '
-    'well, shown by a dated picture pair.'
-)
-# Exact repository labels for the five Rev 2.2 World, plants and catalogue
-# repos. Use the fingerprints from tests/test_oss_hygiene.py for private names.
-PARAGRAPH_REPOS = {"vegetation", "botany", "atlas"}
-PRIVATE_PARAGRAPH_REPOS = {"f5fe05cb92f69dbe", "e20be6a7c3f31410"}
 ADMIN_SCOPE = re.compile(r"^(?:governance|signing|metadata)(?:[- ]only)?[ \t]*(?::|$)", re.I)
 # Match explicit assignments, not a maker's reference to a past review.
 REVIEW = re.compile(
-    r"^[ \t]*(?:please[ \t]+)?(?:(?:independent(?:ly)?|cross-family|adversarial(?:ly)?|ruthlessly|code)[ \t]+)*"
-    r"review(?:ing|er)?\b"
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:please[ \t]+)?"
+    r"(?:(?:second|final|independent(?:ly)?|cross-family|adversarial(?:ly)?|ruthlessly|code)[ \t]+)*"
+    r"(?:re-)?review(?:ing|er)?\b"
     r"|\breview(?:ing)?\s+REM-\d+|\bREM-\d+[a-z]?\b[: \t-]+review\b"
     r"|\[review\]|\brole:\s*review(?:er)?\b",
     re.I | re.M,
@@ -108,31 +86,89 @@ def items_hash(lock: dict) -> str:
 
 def _unique(pairs: list) -> dict:
     if len(dict(pairs)) != len(pairs):
-        raise Refused("Duplicate lock field")
+        raise Refused("Duplicate JSON field")
     return dict(pairs)
 
 
-def verified_lock(settings: Policy) -> dict | None:
+def policy_path() -> Path:
+    path = Path(os.environ.get("ORCH_GUARD_POLICY", config_dir() / "guard-policy.json")).expanduser()
+    if not path.is_absolute():
+        raise Refused("Guard policy path must be absolute")
+    return path
+
+
+def _visible(value: object) -> bool:
+    return isinstance(value, str) and any(unicodedata.category(c)[0] in "LNPS" for c in value)
+
+
+def read_policy() -> dict:
+    path = policy_path()
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise Refused("Guard policy missing or unsafe")
+        rules = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+        validate_policy(rules)
+        return rules
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise Refused("Guard policy missing, unreadable or malformed") from exc
+
+
+def validate_policy(rules: dict) -> None:
+    for key in ("expectedPlanSha256", "expectedItemsSha256"):
+        if not re.fullmatch("[0-9a-f]{64}", rules[key]):
+            raise Refused("Invalid guard policy seal")
+    for key in ("signers", "guardedRepos"):
+        names = rules[key]
+        if (not isinstance(names, list) or not names or not all(_visible(n) for n in names)
+                or len(set(names)) != len(names)):
+            raise Refused("Invalid guard policy names")
+    if not _visible(rules["requiredParagraph"]):
+        raise Refused("Empty guard policy paragraph")
+    wake = rules["wakeTemplates"]
+    if not re.fullmatch(r"[\w-]+", wake["area"]):
+        raise Refused("Invalid wake directory")
+    for key, fields in (("header", ["time"]), ("hourly", []), ("inbox", ["path"]),
+                        ("run", ["id", "status", "time", "title"]), ("footer", ["brief"])):
+        line = wake[key]
+        if not _visible(line) or len(line.splitlines(keepends=True)) != 1 or line != line.strip():
+            raise Refused("Invalid wake line")
+        if re.findall(r"\{(\w+)\}", line) != fields or line.count("{") != len(fields) or line.count("}") != len(fields):
+            raise Refused("Invalid wake fields")
+
+
+def read_lock(settings: Policy) -> dict | None:
     path = settings.leads / "REMEDIATION-LOCK.json"
     try:
-        try:
-            lock = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
-        except FileNotFoundError:
-            if not settings.required and not path.is_symlink():
-                return None
-            raise Refused("Required remediation lock missing")
+        lock = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+        if not isinstance(lock, dict):
+            raise Refused("Invalid lock")
+        return lock
+    except FileNotFoundError:
+        if not settings.required and not path.is_symlink():
+            return None
+        raise Refused("Required remediation lock missing")
+    except (OSError, ValueError) as exc:
+        raise Refused("Unreadable or malformed remediation lock") from exc
+
+
+def check_lock(settings: Policy, lock: dict, rules: dict) -> dict | None:
+    try:
+        seal = rules["expectedPlanSha256"], rules["expectedItemsSha256"]
         if lock["plan"] != f"reports/leads/{PLAN}":
             raise Refused("Unexpected remediation plan")
         plan_hash = hashlib.sha256((settings.leads / PLAN).read_bytes()).hexdigest()
-        if plan_hash != lock["planSha256"] or plan_hash != SEAL[0]:
+        if plan_hash != lock["planSha256"] or plan_hash != seal[0]:
             raise Refused("planSha256 mismatch")
         if lock.get("itemsSha256Recipe") != RECIPE:
             raise Refused("itemsSha256Recipe mismatch")
         digest = items_hash(lock)
-        if digest != lock["itemsSha256"] or digest != SEAL[1]:
+        if digest != lock["itemsSha256"] or digest != seal[1]:
             raise Refused("itemsSha256 mismatch")
-        if set(lock["signatures"]) != SIGNERS or any(
-            s["signed"] is not True or (s["planSha256"], s["itemsSha256"]) != SEAL
+        repos = {repo for item in lock["items"] for repo in item["repos"]}
+        if not repos.issuperset(rules["guardedRepos"]):
+            raise Refused("Guard policy repository outside lock")
+        if set(lock["signatures"]) != set(rules["signers"]) or any(
+            s["signed"] is not True or (s["planSha256"], s["itemsSha256"]) != seal
             for s in lock["signatures"].values()
         ):
             raise Refused("Invalid lock signatures")
@@ -140,7 +176,7 @@ def verified_lock(settings: Policy) -> dict | None:
         if type(lock["active"]) is not bool:
             raise Refused("Invalid lock state")
         words = lock.get("liftedWords")
-        if lock.get("liftedBy") == "owner" and isinstance(words, str) and words.strip():
+        if lock.get("liftedBy") == "owner" and _visible(words):
             return None
         if not lock["active"]:
             raise Refused("Lock tamper: inactive without owner lift")
@@ -149,6 +185,18 @@ def verified_lock(settings: Policy) -> dict | None:
         raise
     except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
         raise Refused("Unreadable or malformed remediation lock or plan") from exc
+
+
+def _verified(settings: Policy) -> tuple[dict | None, dict | None]:
+    lock = read_lock(settings)
+    if lock is None:
+        return None, None
+    rules = read_policy()
+    return check_lock(settings, lock, rules), rules
+
+
+def verified_lock(settings: Policy) -> dict | None:
+    return _verified(settings)[0]
 
 
 def allowed_item(lock: dict, tag: str, repo: str) -> dict:
@@ -187,40 +235,37 @@ def _admin_scope(title: str, prompt: str) -> bool:
     return any(ADMIN_SCOPE.match(text.strip()) for text in (title, first_line))
 
 
-def _paragraph_repo(repo: str) -> bool:
-    fingerprint = hashlib.sha256(("orch-hygiene:" + repo).encode()).hexdigest()[:16]
-    return repo in PARAGRAPH_REPOS or fingerprint in PRIVATE_PARAGRAPH_REPOS
-
-
-def _wake(leads: Path, run_id: str, message: str, store: Store | None) -> bool:
-    plants = leads / "plants"
+def _wake(leads: Path, run_id: str, message: str, store: Store | None, templates: dict) -> bool:
+    area = leads / templates["area"]
     lines = message.split("\n")
-    if len(lines) < 3 or not re.fullmatch(r"WAKE (?:[01][0-9]|2[0-3]):[0-5][0-9]Z", lines[0]):
+    header = re.escape(templates["header"]).replace(re.escape("{time}"), r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+    if len(lines) < 3 or not re.fullmatch(header, lines[0]):
         return False
-    if lines[-1] != f'Follow "Each time you are woken" in {plants / "BRIEF.md"}. End the turn when nothing is runnable.':
+    if lines[-1] != templates["footer"].format(brief=area / "BRIEF.md"):
         return False
-    if (plants / "lead-run.txt").read_text().split() != [run_id]:
+    if (area / "lead-run.txt").read_text().split() != [run_id]:
         return False
     news = lines[1:-1]
-    if news == ["- hourly check, nothing new"]:
+    if news == [templates["hourly"]]:
         return True
-    # Compare the variable parts against the same sources as lead-wake.py.
-    # In particular a syntactically plausible title is still arbitrary text.
+    inbox_pattern = re.escape(templates["inbox"]).replace(re.escape("{path}"), "(.+)")
+    run_prefix = re.escape(templates["run"].partition("{id}")[0])
     runs: set[str] | None = None
     inbox = False
     for line in news:
-        if line.startswith("- message from the organisation lead: "):
+        note = re.fullmatch(inbox_pattern, line)
+        if note:
             inbox = True
-            path = Path(line.removeprefix("- message from the organisation lead: "))
-            if (path.parent != plants / "inbox" or path.suffix != ".md" or path.is_symlink()
-                    or not path.is_file() or line != f"- message from the organisation lead: {path}"):
+            path = Path(note[1])
+            if (path.parent != area / "inbox" or path.suffix != ".md" or path.is_symlink()
+                    or not path.is_file() or line != templates["inbox"].format(path=path)):
                 return False
             continue
-        match = re.fullmatch(r"- run ([\w.-]+) ended \(.*", line)
+        match = re.match(run_prefix + r"([\w.-]+)", line)
         if inbox or not match or store is None:
             return False
         if runs is None:
-            runs = {row.split()[0] for row in (plants / "runs.txt").read_text().splitlines() if row.strip()}
+            runs = {row.split()[0] for row in (area / "runs.txt").read_text().splitlines() if row.strip()}
         rid = match[1]
         if rid not in runs:
             return False
@@ -228,7 +273,8 @@ def _wake(leads: Path, run_id: str, message: str, store: Store | None) -> bool:
         run = store.get_run(rid)
         if not run or run["status"] not in FINISHED_STATUSES:
             return False
-        if line != f"- run {rid} ended ({run['status']}, {run['ended_at'][11:16]}Z): {run['title']}":
+        if line != templates["run"].format(id=rid, status=run["status"], time=run["ended_at"][11:16],
+                                           title=run["title"]):
             return False
     return True
 
@@ -266,7 +312,7 @@ def _append(path: Path, record: dict) -> None:
 
 
 def _override(leads: Path, run_id: str, words: str) -> None:
-    if not isinstance(words, str) or not words.strip():
+    if not _visible(words):
         raise Refused("Guard override requires owner words")
     leads.mkdir(mode=0o700, parents=True, exist_ok=True)
     audit = {"at": utc_now(), "run": run_id, "ownerWordsSha256": hashlib.sha256(words.encode()).hexdigest()}
@@ -339,22 +385,23 @@ def reserve(*, repo: str, run_id: str, title: str, prompt: str, provider: str, o
     """Reserve before cloning. A detached launch hands off cleanup to supervisor.main."""
     settings = policy()
     leads = settings.leads
-    lock = verified_lock(settings)
+    lock, rules = _verified(settings)
     if "\u2014" in title or "\u2014" in prompt:
         raise Refused("Title or prompt contains U+2014")
     if type(non_heavy) is not bool:
         raise Refused("non_heavy must be a boolean")
     path = None
     try:
-        wake = original is not None and _wake(leads, run_id, prompt, store)
+        wake = (rules is not None and original is not None
+                and _wake(leads, run_id, prompt, store, rules["wakeTemplates"]))
         item = ""
         grandfathered = False
         if lock and not wake:
             item, grandfathered = _item(lock, repo, run_id, title, prompt, provider, original)
-        if _paragraph_repo(repo) and not (wake or grandfathered or _admin_scope(title, prompt)):
+        if rules and repo in rules["guardedRepos"] and not (wake or grandfathered or _admin_scope(title, prompt)):
             brief = re.sub(r"(?m)^\s*> ?", "", prompt + "\n" + (original or ""))
-            if PARAGRAPH not in " ".join(brief.split()):
-                raise Refused("Missing verbatim 23 Dec paragraph")
+            if " ".join(rules["requiredParagraph"].split()) not in " ".join(brief.split()):
+                raise Refused("Missing required verbatim paragraph")
         if override is not None:
             _override(leads, run_id, override)
         hold = Path.home() / ".foliage-lanes/hold"

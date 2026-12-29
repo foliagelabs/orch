@@ -1,8 +1,8 @@
 # REM-01a activation and review
 
-The shared supervisor checks CLI and MCP dispatch before cloning and checks steering before retitling or launching. The lock is read fresh on each call. The approved Rev 2.2 plan and item digests are pinned in `orch/guard.py`. A new seal requires a reviewed pin update. Each of the four named signatures must affirm both digests. The guard checks local approval records. It does not authenticate the signers with public keys.
+The shared supervisor checks CLI and MCP dispatch before cloning and checks steering before retitling or launching. The guard reads the lock and local policy on each call. When a lock is present, a missing, malformed, unreadable or mismatched policy prevents work. Each signer listed in the policy must affirm both pinned digests. The guard checks local approval records. It does not authenticate the signers with public keys.
 
-Dispatch, merge checks and session hooks verify the seal before honoring a lift. A lift requires `liftedBy` equal to `owner` and nonblank `liftedWords`. An inactive lock without both fields is treated as tampering.
+Dispatch, merge checks and session hooks verify the seal before honoring a lift. A lift requires `liftedBy` equal to `owner` and visible text in `liftedWords`. Control, format, combining and whitespace characters alone are insufficient. An inactive lock without both fields is treated as tampering.
 
 ## Governance runbook
 
@@ -16,7 +16,7 @@ python3 -I tools/activate-guard.py
 
 After independent approval and merge, arrange a quiet window before updating the checkout behind the PATH symlink. Pause new dispatch and the wake scheduler, let current turns finish and confirm there are no active runs. Updating that checkout already affects new CLI invocations. Leave the existing PATH symlink pointing to the reviewed checkout's `bin/orch`. Use the same config and state database as the running service.
 
-1. Back up the two helper scripts and the three settings files privately. Check the engine helper has no pending edits. Run the following from the merged workspace `orch` checkout, outside any worker.
+1. Back up the two helper scripts, the three settings files and any existing guard policy privately. Check the engine helper has no pending edits. Run the following from the merged workspace `orch` checkout, outside any worker.
 
    ```sh
    python3 -I tools/activate-guard.py
@@ -25,6 +25,14 @@ After independent approval and merge, arrange a quiet window before updating the
 
 2. Inspect the installed changes. Activation refuses a busy database, an unexpected checkout or symlink target, and unknown helper layouts. It atomically replaces each changed file, preserves existing settings and unrelated hooks, and can be rerun after interruption. It leaves the live binary and symlink alone. It updates the local engine helper in its own checkout. Keep that change under review in its owning repository.
 3. Restart the existing MCP server from the same checkout, reload both session clients, and confirm the hooks are enabled and trusted. Rerun the offline tests. From the workspace root try `git push --dry-run` through each session client and confirm a hook refusal. Resume scheduling only after checking the guard. Leave the lock in place for the independent receipt.
+
+### Local policy
+
+Keep `guard-policy.json` private and outside the repository. It defaults to the orch config directory (`~/.config/orch`), with an absolute `ORCH_GUARD_POLICY` override for isolated tests. Use the same path for every client. The file contains `expectedPlanSha256`, `expectedItemsSha256`, `signers`, `requiredParagraph`, `guardedRepos` and `wakeTemplates`.
+
+Preflight builds a candidate in memory and checks any installed policy against it. Initial enrollment trusts the local sources. Independently verify the lock, four signer records, plan and skill before first activation. The installer recomputes both hashes, reads the single Markdown quote from `~/.codex/skills/foliage-orch/SKILL.md`, and parses the local `reports/leads/lead-wake.py` without executing it. For the current plan it selects the five repository labels from phases above zero excluding `architecture` and `web`. It requires one registered wake directory. Review these assumptions if the layout changes.
+
+Only `--activate` creates the mode-0600 file. The installer refuses to replace an existing policy on drift. A new seal needs a separate, reviewed local policy update. Never commit the policy, its inputs or their contents.
 
 ### Installed settings
 
@@ -42,15 +50,15 @@ The installer appends this entry to `hooks.BeforeTool` in `~/.gemini/settings.js
 }
 ```
 
-The hook reads the [Gemini BeforeTool](https://geminicli.com/docs/hooks/reference/) or [Claude PreToolUse](https://code.claude.com/docs/en/hooks) event on stdin. Exit 2 blocks the action. In the workspace, it checks the seal, rejects direct merges, common publication tools and compound push commands, and permits a simple tagged branch push such as `ORCH_ITEM=REM-01a git -C orch push origin HEAD:orch/topic`. Invoke the patched helpers directly. The hook inspects visible commands. It cannot enforce policy inside arbitrary programs, aliases, other clients or remote systems. Keep repository protections in force.
+The hook reads the [Gemini BeforeTool](https://geminicli.com/docs/hooks/reference/) or [Claude PreToolUse](https://code.claude.com/docs/en/hooks) event on stdin. Exit 2 blocks the action. In the workspace, it checks the seal, rejects direct merges, common publication tools and compound push commands, and permits a simple tagged branch push such as `ORCH_ITEM=REM-01a git -C orch push origin HEAD:orch/topic`. Invoke the patched helpers directly with the attestation variables set inline, via `env`, or exported in the shell. Each command in a compound invocation is checked separately. The hook inspects visible commands. It cannot enforce policy inside arbitrary programs, aliases, other clients or remote systems. Keep repository protections in force.
 
 ## Dispatch and steering
 
-Start a brief with exactly `REMEDIATION: REM-01a` (replace with the relevant item). The current phase is the first phase with a status other than `verified_live`. Only signed exceptions may start later work. The repository must belong to the item. Use `Review:` for review titles. Explicit assignments such as `REM-01a review`, `[review]`, `Role: reviewer` and a brief line starting with `Review the PR` also require a listed reviewer independent of all makers. Antigravity maps to Gemini.
+Start a brief with exactly `REMEDIATION: REM-01a` (replace with the relevant item). The current phase is the first phase with a status other than `verified_live`. Only signed exceptions may start later work. The repository must belong to the item. Use `Review:` for review titles. Explicit assignments such as `REM-01a review`, `[review]`, `Role: reviewer`, `Re-review:`, `Second review`, `Final review:` and brief lines starting with `- Review` or `Reviewing` also require a listed reviewer independent of all makers. Antigravity maps to Gemini.
 
-A short steer inherits the original in-progress tag or an active signed grandfather mapping. It cannot switch items. Only the run in `plants/lead-run.txt` can receive lightweight wake steers. The guard checks the hourly, completion and inbox templates against the registered run list, stored results and local inbox as applicable. U+2014 is forbidden in both titles and prompts.
+A short steer inherits the original in-progress tag or an active signed grandfather mapping. It cannot switch items. Only the run in the configured wake directory’s `lead-run.txt` can receive lightweight wake steers. The guard checks the hourly, completion and inbox templates against the registered run list, stored results and local inbox as applicable. U+2014 is forbidden in both titles and prompts.
 
-Briefs for the five World, plants and catalogue repositories covered by Rev 2.2 require the complete 23 Dec `PARAGRAPH` in `orch/guard.py` with only wrapping and Markdown quote prefixes normalized. A steer can reuse the original paragraph. Steers of signed `active_exception` runs are exempt. For purely administrative work, start the title or first brief line after the tag with `Governance:`, `Signing:` or `Metadata:`. An explicit label such as `Metadata-only:` also works. Reserve these labels for tasks confined to that scope.
+Briefs for repositories in `guardedRepos` require the complete `requiredParagraph` from the local policy with only wrapping and Markdown quote prefixes normalized. A steer can reuse the original paragraph. Steers of signed `active_exception` runs are exempt. For purely administrative work, start the title or first brief line after the tag with `Governance:`, `Signing:` or `Metadata:`. An explicit label such as `Metadata-only:` also works. Reserve these labels for tasks confined to that scope.
 
 * Work is heavy by default. During hold use `--non-heavy` (alias `--read-only`, MCP `non_heavy: true`) only as an explicit workload declaration. This flag does not sandbox the worker.
 * WIP records without paths allow parallel work and read-only reviews. Use repeatable `--path` or MCP `paths` to claim specific paths. Equal paths and parent/child pairs conflict, including for reviews. Use `--path .` to claim the repository. The detached supervisor owns the record through completion. A successful local reap drops it too.
@@ -65,4 +73,4 @@ orch merge-check --repo acme/app --pr 42 --head "$ORCH_REVIEWED_HEAD" \
   --reviewer "$ORCH_REVIEWER_FAMILY" --maker "$ORCH_MAKER_FAMILY"
 ```
 
-The check reads the current GitHub PR via REST and refuses missing or ambiguous item IDs, wrong repositories, unauthorized phases, mismatched heads and invalid families. It never merges. Activation inserts this check with `--tested-head` immediately before the lead squash and both engine merge calls. Existing CI and head pins remain in place. The lead helper preserves the supplied body without adding a fixed co-author.
+The check reads the current GitHub PR via REST and refuses missing or ambiguous item IDs, wrong repositories, unauthorized phases, mismatched heads and invalid families. It never merges. Activation inserts this check with `--tested-head` immediately before the lead squash and both engine merge calls. The installer preserves existing CI checks, head pins, merge body and co-author handling byte for byte.
