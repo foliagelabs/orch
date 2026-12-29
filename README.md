@@ -278,6 +278,9 @@ agent your user account without confirmation prompts, so only use it in disposab
 
 ## Configuration
 
+See [dispatch, steering, merge and session guards](GUARDS.md) for sealed workspaces, policy configuration,
+the offline self-test and the approval-time activation procedure.
+
 Everything works with zero configuration. Settings resolve in this order: **command-line flag >
 environment variable > `config.json` > built-in default.** `orch init` writes a commented starter file;
 keys that start with `//` are comments.

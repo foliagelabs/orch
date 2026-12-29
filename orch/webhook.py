@@ -203,3 +203,10 @@ def post_batch(cfg: WebhookConfig, collection: str, docs: list[dict[str, Any]], 
         count = body.get("written") if isinstance(body, dict) else None
         written += count if isinstance(count, int) and count >= 0 else len(chunk)
     return written
+
+
+def post_need(cfg: WebhookConfig, need: dict[str, Any]) -> None:
+    """Create a single Dashboard need using the same no-redirect transport."""
+    req = Request(f"{cfg.url}/api/status/needs", data=json.dumps(need).encode(), headers=cfg.headers(), method="POST")
+    with _OPENER.open(req, timeout=5) as response:
+        response.read()

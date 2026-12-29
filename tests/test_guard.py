@@ -1,0 +1,358 @@
+"""Offline guard tests. Neither a real provider nor GitHub is invoked."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import threading
+import time
+from unittest import mock
+
+from _support import HermeticTestCase, make_temp_repo
+from orch import cli, guard, supervisor
+from orch.mcp_server import handle_request
+from orch.reap import reap_runs
+from orch.store import Store
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+TAG = "REMEDIATION: REM-01a\n"
+SHA = "a" * 40
+
+
+class GuardCase(HermeticTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store = Store()
+        self.repo = make_temp_repo(self.base, "app")
+        self.leads = self.base / "reports/leads"
+        self.leads.mkdir(parents=True)
+        self.cfg = {"workspace_root": str(self.base), "dispatch_guard": {"leads_dir": str(self.leads)}}
+        self.write_config(self.cfg)
+        self.plan = self.leads / guard.PLAN
+        self.plan.write_text("approved plan\n")
+        self.path = self.leads / "REMEDIATION-LOCK.json"
+        self.hold = self.home / ".foliage-lanes/hold"
+        self.hold.parent.mkdir()
+        self.lock = {
+            "active": True, "itemsSha256Recipe": guard.RECIPE, "plan": "reports/leads/" + guard.PLAN,
+            "decision5bDeadlineUtc": "2027-01-03T23:59:59Z",
+            "grandfatheredRuns": [{"runId": "legacy", "itemId": "REM-03", "disposition": "active_exception"}],
+            "signedParallelExceptions": [{"itemId": "REM-03", "reason": "étude"}],
+            "items": [
+                {"id": tag, "phase": phase, "repos": ["app", "botany"], "status": "in_progress",
+                 "receipt": None, "makers": [{"family": "codex"}], "reviewers": [{"family": "claude"}, {"family": "gemini"}]}
+                for tag, phase in [("REM-01a", 0), ("REM-02", 1), ("REM-03", 2)]
+            ],
+        }
+        payload = {k: self.lock[k] for k in ("grandfatheredRuns", "signedParallelExceptions", "decision5bDeadlineUtc")}
+        payload["items"] = [dict(id=i["id"], phase=i["phase"], repos=i["repos"], makers=i["makers"],
+                                 reviewers=i["reviewers"]) for i in self.lock["items"]]
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        hashes = dict(planSha256=hashlib.sha256(self.plan.read_bytes()).hexdigest(),
+                      itemsSha256=hashlib.sha256(raw).hexdigest())
+        self.lock.update(hashes, signatures={k: dict(signed=True, **hashes) for k in guard.SIGNERS})
+        self.save()
+        self.enterContext(mock.patch.object(guard, "SEAL", tuple(hashes.values())))
+        self.enterContext(mock.patch("orch.supervisor.shutil.which", return_value=None))
+
+    def save(self):
+        self.path.write_text(json.dumps(self.lock))
+
+    def mcp(self, tool, **args):
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "orch_" + tool, "arguments": args}}
+        result = handle_request(self.store, req)["result"]
+        return result["isError"], result["content"][0]["text"]
+
+    def cli(self, *args):
+        out = io.StringIO()
+        with redirect_stderr(out), redirect_stdout(out):
+            code = cli.main(list(args))
+        return code, out.getvalue()
+
+    def reject(self, expected, prompt=TAG + "work", title="Task", **options):
+        args = ["dispatch", "--repo", "app", "--prompt", prompt, "--title", title, "--provider", "mock",
+                "--simulate", "codex"]
+        if "guard_override" in options:
+            args += ["--guard-override", options["guard_override"]]
+        with mock.patch.object(supervisor, "prepare_workspace", side_effect=AssertionError("unexpected clone")) as clone:
+            for error, text in (self.cli(*args), self.mcp("dispatch", repo="app", prompt=prompt, title=title,
+                                                         provider="mock", simulate_provider="codex", **options)):
+                self.assertTrue(error)
+                self.assertIn(expected, text)
+            clone.assert_not_called()
+
+    def reserve(self, rid="one", **kwargs):
+        args = dict(repo="app", run_id=rid, title="Task", prompt=TAG + "work", provider="codex")
+        return guard.reserve(**dict(args, **kwargs))
+
+    def finished(self, rid="one", prompt=TAG + "work"):
+        self.store.create_run(run_id=rid, repo="app", repo_path=str(self.repo), workspace_path=str(self.repo),
+                              branch="orch/" + rid, title="Task", provider="mock", model="mock", effort="",
+                              mode="solo", isolation="dev", prompt=prompt)
+        self.store.update_run(rid, status="done")
+        spec = self.orch_home / "runs" / rid / "spec.json"
+        spec.parent.mkdir(parents=True)
+        spec.write_text(json.dumps(dict(provider="mock", simulate_provider="codex", run_id=rid, prompt=prompt)))
+        return rid
+
+    def test_both_front_doors_refuse_before_cloning(self):
+        self.reject("First line", "untagged")
+        self.reject("First line", "\n" + TAG)
+        self.reject("Unknown", "REMEDIATION: REM-99")
+        self.reject("out of phase", "REMEDIATION: REM-02")
+        self.reject("Cross-family", title="Review: changes")
+        self.reject("Cross-family", TAG + "Please review REM-01a")
+        self.reject("U+2014", TAG + "a\u2014b")
+        self.reject("23 Dec", TAG + "Update World")
+        self.hold.touch()
+        self.reject("on hold")
+        self.reject("owner words", guard_override="  ")
+
+    def test_integrity_and_mutable_fields(self):
+        self.lock["items"][0].update(receipt="ok", status="verified_live")
+        self.save()
+        with self.reserve(prompt="REMEDIATION: REM-02", original=""):
+            pass
+        self.lock["items"][0]["phase"] = 3
+        self.save()
+        self.reject("itemsSha256", guard_override="permission")
+        self.lock["items"][0]["phase"] = 0
+        self.lock["itemsSha256"] = "0" * 64
+        self.save()
+        self.reject("itemsSha256")
+        self.plan.write_text("changed")
+        self.reject("planSha256")
+        self.path.unlink()
+        self.reject("lock missing")
+        self.path.write_text("{")
+        self.reject("malformed")
+
+    def test_signatures_and_lift(self):
+        sig = self.lock["signatures"]["orgLead"]
+        for field, bad in (("signed", 1), ("planSha256", "wrong"), ("itemsSha256", "wrong")):
+            with mock.patch.dict(sig, {field: bad}):
+                self.save()
+                self.reject("signatures")
+        del self.lock["signatures"]["orgLead"]
+        self.save()
+        self.reject("signatures")
+        self.lock.update(liftedBy="owner", liftedWords=" ")
+        self.save()
+        self.reject("signatures")
+        self.lock["liftedWords"] = "continue"
+        self.save()
+        with self.reserve(original="", prompt="work"):
+            pass
+        self.reject("U+2014", "x\u2014y")
+
+    def test_parallel_exception_and_distinct_reviewers(self):
+        for provider in ("claude", "agy"):
+            with self.reserve(prompt="REMEDIATION: REM-03", title="Review: task", provider=provider, original=""):
+                pass
+        with mock.patch.object(supervisor, "prepare_workspace", return_value=(self.repo, "orch/test")), \
+             mock.patch.object(supervisor.subprocess, "run") as launch:
+            err, _ = self.mcp("dispatch", repo="app", title="Task", prompt="REMEDIATION: REM-03", provider="mock")
+            self.assertFalse(err)
+            launch.assert_called_once()
+
+    def test_inactive_always_enforces_paragraph_and_hold(self):
+        self.lock["active"] = False
+        self.save()
+        self.reject("23 Dec", "plants: Nothing borrowed, nothing made up.")
+        self.reject("23 Dec", "catalogue")
+        with self.assertRaisesRegex(guard.Refused, "23 Dec"):
+            with self.reserve(repo="botany", prompt="work"):
+                pass
+        self.hold.touch()
+        self.reject("on hold", "untagged")
+        with self.reserve(original="", non_heavy=True, repo="botany", prompt="> " + guard.PARAGRAPH):
+            pass
+
+    def test_steer_checks_before_retitle_and_allows_continuation(self):
+        rid = self.finished()
+        with mock.patch.object(supervisor, "run_worker_from_spec", return_value=self.store.get_run(rid)) as worker:
+            for err, text in (self.cli("steer", rid, "bad\u2014", "--title", "changed"),
+                              self.mcp("steer", run_id=rid, message="bad\u2014", title="changed")):
+                self.assertTrue(err)
+                self.assertIn("U+2014", text)
+            self.assertEqual(self.store.get_run(rid)["title"], "Task")
+            self.assertTrue(self.mcp("steer", run_id=rid, message="REMEDIATION: REM-03")[0])
+            self.assertTrue(self.cli("steer", rid, "work", "--title", "Review: now")[0])
+            worker.assert_not_called()
+            self.assertFalse(self.mcp("steer", run_id=rid, message="continue")[0])
+            self.assertEqual(self.cli("steer", rid, TAG + "finish")[0], 0)
+            self.assertEqual(worker.call_count, 2)
+            self.assertFalse(list((self.leads / "wip").glob("*.json")))
+
+    def test_legacy_steer_and_registered_wake_only(self):
+        self.finished("legacy", "old")
+        self.finished("lead", "old")
+        plants = self.leads / "plants"
+        plants.mkdir()
+        (plants / "lead-run.txt").write_text("lead extra")
+        wake = ('WAKE 12:00Z\n- hourly check, nothing new\nFollow "Each time you are woken" in '
+                + str(plants / "BRIEF.md") + ". End the turn when nothing is runnable.")
+        with mock.patch.object(supervisor, "run_worker_from_spec", return_value=self.store.get_run("lead")) as worker:
+            self.assertTrue(self.mcp("steer", run_id="lead", message="untagged")[0])
+            self.assertFalse(self.mcp("steer", run_id="legacy", message="finish tests")[0])
+            self.hold.touch()
+            self.assertFalse(self.mcp("steer", run_id="lead", message=wake)[0])
+            self.assertEqual(worker.call_count, 2)
+            self.reject("First line", wake, title="plants-lead-wake")
+
+    def test_claim_conflict_failure_cleanup_and_reap(self):
+        with self.reserve(paths=["src"]) as first:
+            self.assertEqual(json.loads(first.read_text())["item"], "REM-01a")
+            with self.assertRaisesRegex(guard.Refused, "Conflicting"):
+                with self.reserve("two", paths=["src/a"]):
+                    pass
+            with self.reserve("two", paths=["docs"], original="") as second:
+                self.assertTrue(second.exists())
+            self.assertFalse(second.exists())
+        self.finished()
+        self.store.update_run("one", status="running", pid=None)
+        with mock.patch("orch.reap._is_local_run_alive", return_value=(False, "dead")):
+            reap_runs(self.store, grace_sec=0, dry_run=True)
+            self.assertTrue(first.exists())
+            reap_runs(self.store, grace_sec=0, no_push=True)
+            self.assertFalse(first.exists())
+        with mock.patch.object(supervisor, "prepare_workspace", side_effect=ValueError("clone failed")):
+            self.assertTrue(self.cli("dispatch", "--repo", "app", "--prompt", TAG, "--provider", "mock", "--title", "work")[0])
+        self.assertFalse(list(first.parent.glob("*.json")))
+
+    def test_detached_claim_handoff_and_completion(self):
+        self.lock["active"] = False
+        self.save()
+        run = supervisor.dispatch_background(self.store, repo="app", title="Task", prompt="work",
+                                             provider="mock", mode="solo", mock_duration=1.2)
+        rid = run["run_id"]
+        claim = guard.claim_path(guard.policy(), "app", rid)
+        deadline = time.monotonic() + 20
+        adopted = False
+        while time.monotonic() < deadline:
+            if not claim.exists():
+                break
+            with guard._exclusive(claim.parent):
+                if claim.exists():
+                    adopted |= json.loads(claim.read_text())["pid"] != os.getpid()
+            time.sleep(0.05)
+        self.assertTrue(adopted)
+        self.assertFalse(claim.exists())
+        self.assertEqual(self.store.get_run(rid)["status"], "done")
+
+    def test_missing_custom_guard_fails_closed(self):
+        self.cfg["dispatch_guard"]["script"] = str(self.base / "missing")
+        self.write_config(self.cfg)
+        self.reject("local policy")
+
+    def test_override_dashboard_and_offline_alarm(self):
+        sent = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                sent.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(201)
+                self.end_headers()
+
+        self.hold.touch()
+        rid = self.finished()
+        words = "allow this fixture"
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                os.environ["ORCH_STATUS_URL"] = f"http://127.0.0.1:{server.server_port}"
+                with mock.patch.object(supervisor, "run_worker_from_spec", return_value=self.store.get_run(rid)):
+                    self.assertFalse(self.cli("steer", rid, "continue", "--guard-override", words)[0])
+                    self.assertFalse(self.mcp("steer", run_id=rid, message="continue", guard_override=words)[0])
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0][0], "/api/status/needs")
+        self.assertEqual(sent[0][1]["priority"], "needed-now")
+        self.assertNotIn(words, str(sent))
+        audit = (self.leads / "guard-overrides.log").read_text()
+        self.assertEqual(len(audit.splitlines()), 2)
+        self.assertIn(hashlib.sha256(words.encode()).hexdigest(), audit)
+        self.assertNotIn(words, audit)
+        with mock.patch.object(guard, "post_need", side_effect=OSError(words)), redirect_stderr(io.StringIO()) as err:
+            with self.reserve(original="", override=words):
+                pass
+        self.assertIn("ALARM", err.getvalue())
+        self.assertNotIn(words, err.getvalue())
+        self.assertIn("failed", (self.leads / "health-alerts.log").read_text())
+
+    def test_merge_guard_title_review_head_and_family(self):
+        data = dict(title="No tag", head=dict(sha=SHA, ref="orch/app-codex-20261229-010000-abcd"))
+        args = ("merge-check", "--repo", "acme/app", "--pr", "8", "--head", SHA, "--reviewer")
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            gh.return_value.stdout = json.dumps(data)
+            self.assertTrue(self.cli(*args, "claude")[0])
+            data["title"] = "REM-01a: work"
+            gh.return_value.stdout = json.dumps(data)
+            self.assertTrue(self.cli(*args, "codex")[0])
+            self.assertFalse(self.cli(*args, "claude")[0])
+            self.assertTrue(self.cli(*args, "claude", "--maker", "claude")[0])
+            self.assertTrue(self.cli(*args, "claude", "--tested-head", "b" * 40)[0])
+            data["head"]["sha"] = "b" * 40
+            gh.return_value.stdout = json.dumps(data)
+            self.assertTrue(self.cli(*args, "claude")[0])
+
+    def test_workspace_hook(self):
+        check = runpy.run_path(str(TOOLS / "session-guard.py"))["check"]
+        for tool in ("Bash", "run_shell_command"):
+            event = dict(tool_name=tool, cwd=str(self.base), tool_input={"command": "git status"})
+            check(event)
+            for command in ("git push", "git -C app push", "git status && gh pr merge 2", "gh api -X PUT pulls/2/merge",
+                            "git merge topic", "ORCH_ITEM=REM-02 git -C app push origin HEAD:orch/work"):
+                event["tool_input"]["command"] = command
+                with self.assertRaises(guard.Refused):
+                    check(event)
+            event["tool_input"]["command"] = "ORCH_ITEM=REM-01a git -C app push origin HEAD:orch/work"
+            check(event)
+        self.plan.write_text("tamper")
+        with self.assertRaises(guard.Refused):
+            check(event)
+        proc = subprocess.run([sys.executable, "-I", str(TOOLS / "session-guard.py")], input=json.dumps(event),
+                              text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_activation_idempotent_and_busy_refusal(self):
+        activate = runpy.run_path(str(TOOLS / "activate-guard.py"))["main"]
+        root = self.base / "orch"
+        (root / "bin").mkdir(parents=True)
+        binary = self.home / ".local/bin/orch"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(root / "bin/orch")
+        lead = self.leads / "lead-merge.sh"
+        lead.write_text('{ cat "$body"; printf "Co-Authored-By: wrong"; } > "out"\n'
+                        'gh pr merge "$pr" --match-head-commit "$sha" --squash\n')
+        engine = self.base / "sample-engine/tools/lanes/merge-pr.sh"
+        engine.parent.mkdir(parents=True)
+        engine.write_text("gh api -X PUT $R/pulls/$N/merge -f sha=$SHA --jq .\n" * 2)
+        rid = self.finished()
+        self.store.update_run(rid, status="running")
+        with mock.patch.dict(activate.__globals__, ROOT=root), mock.patch.object(sys, "argv", ["activate", "--activate"]), \
+             redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(guard.Refused, "active runs"):
+                activate()
+            self.store.update_run(rid, status="done")
+            activate()
+            activate()
+        self.assertEqual(engine.read_text().count("merge-check"), 2)
+        self.assertEqual(lead.read_text().count("merge-check"), 1)
+        self.assertNotIn("Co-Authored-By", lead.read_text())
+        for directory, key in ((self.home / ".gemini", "BeforeTool"), (self.base / ".claude", "PreToolUse")):
+            data = json.loads((directory / "settings.json").read_text())
+            self.assertEqual(len(data["hooks"][key]), 1)

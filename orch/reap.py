@@ -27,6 +27,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from . import guard
 from .config import setting_bool
 from .store import STALE_SECONDS, Store, default_host, parse_utc
 from .webhook import InsecureWebhook, WebhookNotConfigured, post_batch, resolve_webhook
@@ -269,6 +270,7 @@ def reap_runs(
             if not updated:
                 # Run transitioned to a terminal state between scan and atomic update.
                 continue
+            guard.release(guard.claim_path(guard.policy(), run["repo"], run_id))
 
         reaped.append(
             {
