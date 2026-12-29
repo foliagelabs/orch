@@ -15,7 +15,7 @@ import time
 from unittest import mock
 
 from _support import HermeticTestCase, make_temp_repo
-from orch import cli, guard, supervisor
+from orch import cli, guard, merge_guard, supervisor
 from orch.mcp_server import handle_request
 from orch.reap import reap_runs
 from orch.store import Store
@@ -45,7 +45,8 @@ class GuardCase(HermeticTestCase):
             "grandfatheredRuns": [{"runId": "legacy", "itemId": "REM-03", "disposition": "active_exception"}],
             "signedParallelExceptions": [{"itemId": "REM-03", "reason": "étude"}],
             "items": [
-                {"id": tag, "phase": phase, "repos": ["app", "botany"], "status": "in_progress",
+                {"id": tag, "phase": phase, "repos": ["app", "botany", "vegetation", "orch", "architecture"],
+                 "status": "in_progress",
                  "receipt": None, "makers": [{"family": "codex"}], "reviewers": [{"family": "claude"}, {"family": "gemini"}]}
                 for tag, phase in [("REM-01a", 0), ("REM-02", 1), ("REM-03", 2)]
             ],
@@ -92,8 +93,8 @@ class GuardCase(HermeticTestCase):
         args = dict(repo="app", run_id=rid, title="Task", prompt=TAG + "work", provider="codex")
         return guard.reserve(**dict(args, **kwargs))
 
-    def finished(self, rid="one", prompt=TAG + "work"):
-        self.store.create_run(run_id=rid, repo="app", repo_path=str(self.repo), workspace_path=str(self.repo),
+    def finished(self, rid="one", prompt=TAG + "work", repo="app"):
+        self.store.create_run(run_id=rid, repo=repo, repo_path=str(self.repo), workspace_path=str(self.repo),
                               branch="orch/" + rid, title="Task", provider="mock", model="mock", effort="",
                               mode="solo", isolation="dev", prompt=prompt)
         self.store.update_run(rid, status="done")
@@ -110,7 +111,7 @@ class GuardCase(HermeticTestCase):
         self.reject("Cross-family", title="Review: changes")
         self.reject("Cross-family", TAG + "Please review REM-01a")
         self.reject("U+2014", TAG + "a\u2014b")
-        self.reject("23 Dec", TAG + "Update World")
+        self.reject("U+2014", title="a\u2014b")
         self.hold.touch()
         self.reject("on hold")
         self.reject("owner words", guard_override="  ")
@@ -146,11 +147,57 @@ class GuardCase(HermeticTestCase):
         self.lock.update(liftedBy="owner", liftedWords=" ")
         self.save()
         self.reject("signatures")
-        self.lock["liftedWords"] = "continue"
-        self.save()
-        with self.reserve(original="", prompt="work"):
+    def test_inactive_requires_owner_lift_on_every_surface(self):
+        check = runpy.run_path(str(TOOLS / "session-guard.py"))["check"]
+        event = dict(tool_name="Bash", cwd=str(self.base), tool_input={"command": "git push"})
+        self.lock["active"] = False
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            for fields in ({}, {"liftedBy": "owner"}, {"liftedWords": "continue"},
+                           {"liftedBy": "other", "liftedWords": "continue"},
+                           {"liftedBy": "owner", "liftedWords": " \t"},
+                           {"liftedBy": "owner", "liftedWords": True}):
+                with self.subTest(fields=fields), mock.patch.dict(self.lock, fields):
+                    self.save()
+                    self.reject("tamper", "untagged", guard_override="permission")
+                    with self.assertRaisesRegex(guard.Refused, "tamper"):
+                        merge_guard.merge_check("acme/app", 8)
+                    with self.assertRaisesRegex(guard.Refused, "tamper"):
+                        check(event)
+            self.lock.update(liftedBy="owner", liftedWords="continue")
+            self.save()
+            with self.reserve(original="", prompt="work"):
+                pass
+            merge_guard.merge_check("acme/app", 8)
+            check(event)
+            gh.assert_not_called()
+
+    def test_seal_precedes_any_lift(self):
+        check = runpy.run_path(str(TOOLS / "session-guard.py"))["check"]
+        event = dict(tool_name="Bash", cwd=str(self.base), tool_input={"command": "git status"})
+        for state in (dict(active=False), dict(active=False, liftedBy="owner", liftedWords="continue"),
+                      dict(active=True, liftedBy="owner", liftedWords="continue")):
+            for field, value, error in (("planSha256", "bad", "planSha256"),
+                                        ("itemsSha256Recipe", "bad", "itemsSha256Recipe"),
+                                        ("items", [], "itemsSha256"), ("signatures", {}, "signatures")):
+                with self.subTest(state=state, field=field), mock.patch.dict(self.lock, state, **{field: value}):
+                    self.save()
+                    self.reject(error, "untagged")
+                    with self.assertRaisesRegex(guard.Refused, error):
+                        merge_guard.merge_check("acme/app", 8)
+                    with self.assertRaisesRegex(guard.Refused, error):
+                        check(event)
+
+    def test_explicit_review_markers_require_reviewer_family(self):
+        for title in ("REM-01a review", "Independent cross-family review, merge", "[REVIEW] patch"):
+            self.reject("Cross-family", title=title)
+        for body in ("Ruthlessly review orch/guard.py", "Context.\nReview the PR.", "Role: reviewer",
+                     "Context.\nREVIEW: read the diff", "[review] test"):
+            self.reject("Cross-family", TAG + body)
+        with self.reserve(title="REM-01a review", provider="claude", original=""):
             pass
-        self.reject("U+2014", "x\u2014y")
+        with self.reserve(title="Fixes after the review, then tests", prompt=TAG + "Fix the defect from the review.",
+                          original=""):
+            pass
 
     def test_parallel_exception_and_distinct_reviewers(self):
         for provider in ("claude", "agy"):
@@ -162,24 +209,49 @@ class GuardCase(HermeticTestCase):
             self.assertFalse(err)
             launch.assert_called_once()
 
-    def test_inactive_always_enforces_paragraph_and_hold(self):
-        self.lock["active"] = False
+    def test_lift_still_enforces_paragraph_hold_and_character_checks(self):
+        self.lock.update(active=False, liftedBy="owner", liftedWords="continue")
         self.save()
-        self.reject("23 Dec", "plants: Nothing borrowed, nothing made up.")
-        self.reject("23 Dec", "catalogue")
-        with self.assertRaisesRegex(guard.Refused, "23 Dec"):
-            with self.reserve(repo="botany", prompt="work"):
-                pass
+        self.reject("U+2014", "x\u2014y")
+        self.reject("U+2014", "untagged", title="x\u2014y")
+        for repo in ("vegetation", "botany", "atlas"):
+            with self.subTest(repo=repo), self.assertRaisesRegex(guard.Refused, "23 Dec"):
+                with self.reserve(repo=repo, prompt="work"):
+                    pass
         self.hold.touch()
         self.reject("on hold", "untagged")
         with self.reserve(original="", non_heavy=True, repo="botany", prompt="> " + guard.PARAGRAPH):
+            pass
+
+    def test_private_paragraph_scope_matches_exact_repo_only(self):
+        fingerprints = {hashlib.sha256(b"orch-hygiene:sample-engine").hexdigest()[:16]}
+        with mock.patch.object(guard, "PRIVATE_PARAGRAPH_REPOS", fingerprints):
+            self.assertTrue(guard._paragraph_repo("sample-engine"))
+            self.assertFalse(guard._paragraph_repo("other-engine"))
+            self.assertFalse(guard._paragraph_repo("sample-engine-tools"))
+
+    def test_paragraph_scope_and_administrative_work(self):
+        for repo in ("orch", "architecture"):
+            with self.reserve(repo=repo, title="World", prompt=TAG + "Check plants and atlas.", original=""):
+                pass
+        for title in ("Governance: check receipts", "Signing only", "Metadata-only: fix labels"):
+            with self.reserve(repo="botany", title=title, original=""):
+                pass
+        with self.reserve(repo="botany", prompt=TAG + "Signing only\nSign the receipt.", original=""):
+            pass
+        with self.assertRaisesRegex(guard.Refused, "23 Dec"):
+            with self.reserve(repo="vegetation", title="Update foliage and metadata", original=TAG):
+                pass
+        with self.reserve(repo="botany", original=TAG + guard.PARAGRAPH, prompt="continue"):
             pass
 
     def test_steer_checks_before_retitle_and_allows_continuation(self):
         rid = self.finished()
         with mock.patch.object(supervisor, "run_worker_from_spec", return_value=self.store.get_run(rid)) as worker:
             for err, text in (self.cli("steer", rid, "bad\u2014", "--title", "changed"),
-                              self.mcp("steer", run_id=rid, message="bad\u2014", title="changed")):
+                              self.mcp("steer", run_id=rid, message="bad\u2014", title="changed"),
+                              self.cli("steer", rid, "continue", "--title", "bad\u2014"),
+                              self.mcp("steer", run_id=rid, message="continue", title="bad\u2014")):
                 self.assertTrue(err)
                 self.assertIn("U+2014", text)
             self.assertEqual(self.store.get_run(rid)["title"], "Task")
@@ -191,21 +263,62 @@ class GuardCase(HermeticTestCase):
             self.assertEqual(worker.call_count, 2)
             self.assertFalse(list((self.leads / "wip").glob("*.json")))
 
-    def test_legacy_steer_and_registered_wake_only(self):
-        self.finished("legacy", "old")
+    def test_grandfathered_plants_steer_only(self):
+        rid = self.finished("legacy", "old", repo="botany")
+        self.store.update_run(rid, title="Changes after the review, then tests")
+        with mock.patch.object(supervisor, "run_worker_from_spec", return_value=self.store.get_run(rid)) as worker:
+            self.assertFalse(self.mcp("steer", run_id=rid, message="finish tests")[0])
+            self.assertEqual(self.cli("steer", rid, "continue")[0], 0)
+            self.assertTrue(self.mcp("steer", run_id=rid, message=TAG + "switch")[0])
+            self.hold.touch()
+            self.assertTrue(self.cli("steer", rid, "continue")[0])
+            self.assertEqual(worker.call_count, 2)
+        with self.assertRaisesRegex(guard.Refused, "23 Dec"):
+            with self.reserve(rid, repo="botany", prompt="REMEDIATION: REM-03"):
+                pass
+
+    def test_registered_wake_only(self):
         self.finished("lead", "old")
+        self.finished("other", "old")
+        self.store.update_run("other", ended_at="2026-12-29T11:59:00Z")
         plants = self.leads / "plants"
         plants.mkdir()
-        (plants / "lead-run.txt").write_text("lead extra")
-        wake = ('WAKE 12:00Z\n- hourly check, nothing new\nFollow "Each time you are woken" in '
-                + str(plants / "BRIEF.md") + ". End the turn when nothing is runnable.")
+        (plants / "lead-run.txt").write_text("lead\n")
+        (plants / "runs.txt").write_text("other\n")
+        inbox = plants / "inbox" / "note.md"
+        inbox.parent.mkdir()
+        inbox.touch()
+        hourly = "- hourly check, nothing new"
+        ended = "- run other ended (done, 11:59Z): Task"
+        note = f"- message from the organisation lead: {inbox}"
+
+        def wake(news):
+            return (f'WAKE 12:00Z\n{news}\nFollow "Each time you are woken" in '
+                    + str(plants / "BRIEF.md") + ". End the turn when nothing is runnable.")
+
         with mock.patch.object(supervisor, "run_worker_from_spec", return_value=self.store.get_run("lead")) as worker:
             self.assertTrue(self.mcp("steer", run_id="lead", message="untagged")[0])
-            self.assertFalse(self.mcp("steer", run_id="legacy", message="finish tests")[0])
             self.hold.touch()
-            self.assertFalse(self.mcp("steer", run_id="lead", message=wake)[0])
-            self.assertEqual(worker.call_count, 2)
-            self.reject("First line", wake, title="plants-lead-wake")
+            for news in (hourly, ended, note, ended + "\n" + note):
+                self.assertFalse(self.mcp("steer", run_id="lead", message=wake(news))[0])
+            for news in ("- run whatever you like", ended + " now", ended.replace("done", "failed"),
+                         hourly + "\n" + note, note + " extra", note.replace("inbox/", "")):
+                self.assertTrue(self.mcp("steer", run_id="lead", message=wake(news))[0])
+            self.assertTrue(self.mcp("steer", run_id="other", message=wake(hourly))[0])
+            (plants / "lead-run.txt").write_text("lead extra")
+            self.assertTrue(self.mcp("steer", run_id="lead", message=wake(hourly))[0])
+            self.assertEqual(worker.call_count, 4)
+            self.reject("First line", wake(hourly), title="plants-lead-wake")
+
+    def test_unclaimed_work_and_review_can_share_a_repo(self):
+        with self.reserve(paths=["src"]), self.reserve("two") as second:
+            self.assertEqual(json.loads(second.read_text())["paths"], [])
+            with self.reserve("three", title="Review: changes", provider="claude", non_heavy=True):
+                with self.reserve("four", paths=["docs"]):
+                    pass
+            with self.assertRaisesRegex(guard.Refused, "Conflicting"):
+                with self.reserve("five", title="Review: changes", provider="claude", paths=["src/file"]):
+                    pass
 
     def test_claim_conflict_failure_cleanup_and_reap(self):
         with self.reserve(paths=["src"]) as first:
@@ -228,9 +341,7 @@ class GuardCase(HermeticTestCase):
         self.assertFalse(list(first.parent.glob("*.json")))
 
     def test_detached_claim_handoff_and_completion(self):
-        self.lock["active"] = False
-        self.save()
-        run = supervisor.dispatch_background(self.store, repo="app", title="Task", prompt="work",
+        run = supervisor.dispatch_background(self.store, repo="app", title="Task", prompt=TAG + "work",
                                              provider="mock", mode="solo", mock_duration=1.2)
         rid = run["run_id"]
         claim = guard.claim_path(guard.policy(), "app", rid)

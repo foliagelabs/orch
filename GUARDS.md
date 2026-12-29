@@ -2,6 +2,8 @@
 
 The shared supervisor checks CLI and MCP dispatch before cloning and checks steering before retitling or launching. The lock is read fresh on each call. The approved Rev 2.2 plan and item digests are pinned in `orch/guard.py`. A new seal requires a reviewed pin update. Each of the four named signatures must affirm both digests. The guard checks local approval records. It does not authenticate the signers with public keys.
 
+Dispatch, merge checks and session hooks verify the seal before honoring a lift. A lift requires `liftedBy` equal to `owner` and nonblank `liftedWords`. An inactive lock without both fields is treated as tampering.
+
 ## Governance runbook
 
 From the reviewed branch, run these offline self-tests and the read-only preflight. The tests use a temporary home, local HTTP and mock workers. The preflight checks the actual seal and both merge helper layouts without changing files.
@@ -44,12 +46,14 @@ The hook reads the [Gemini BeforeTool](https://geminicli.com/docs/hooks/referenc
 
 ## Dispatch and steering
 
-Start a brief with exactly `REMEDIATION: REM-01a` (replace with the relevant item). The current phase is the first phase with a status other than `verified_live`. Only signed exceptions may start later work. The repository must belong to the item. Use `Review:` for review titles. The reviewer must be listed and independent of all makers. Antigravity maps to Gemini.
+Start a brief with exactly `REMEDIATION: REM-01a` (replace with the relevant item). The current phase is the first phase with a status other than `verified_live`. Only signed exceptions may start later work. The repository must belong to the item. Use `Review:` for review titles. Explicit assignments such as `REM-01a review`, `[review]`, `Role: reviewer` and a brief line starting with `Review the PR` also require a listed reviewer independent of all makers. Antigravity maps to Gemini.
 
-A short steer inherits the original in-progress tag or an active signed grandfather mapping. It cannot switch items. The registered Plants Lead wake format is a lightweight control message. A dispatch title cannot claim this exemption. World, plants and catalogue briefs require the complete `PARAGRAPH` in `orch/guard.py` with only wrapping and Markdown quote prefixes normalized. A steer can reuse the original paragraph. U+2014 is forbidden.
+A short steer inherits the original in-progress tag or an active signed grandfather mapping. It cannot switch items. Only the run in `plants/lead-run.txt` can receive lightweight wake steers. The guard checks the hourly, completion and inbox templates against the registered run list, stored results and local inbox as applicable. U+2014 is forbidden in both titles and prompts.
+
+Briefs for the five World, plants and catalogue repositories covered by Rev 2.2 require the complete 23 Dec `PARAGRAPH` in `orch/guard.py` with only wrapping and Markdown quote prefixes normalized. A steer can reuse the original paragraph. Steers of signed `active_exception` runs are exempt. For purely administrative work, start the title or first brief line after the tag with `Governance:`, `Signing:` or `Metadata:`. An explicit label such as `Metadata-only:` also works. Reserve these labels for tasks confined to that scope.
 
 * Work is heavy by default. During hold use `--non-heavy` (alias `--read-only`, MCP `non_heavy: true`) only as an explicit workload declaration. This flag does not sandbox the worker.
-* The default WIP claim covers the repository. Repeat `--path src` or pass MCP `paths` to narrow it. Parent and child paths conflict. The detached supervisor owns the claim through completion. A successful local reap drops it too.
+* WIP records without paths allow parallel work and read-only reviews. Use repeatable `--path` or MCP `paths` to claim specific paths. Equal paths and parent/child pairs conflict, including for reviews. Use `--path .` to claim the repository. The detached supervisor owns the record through completion. A successful local reap drops it too.
 * An owner-authorized `--guard-override` (MCP `guard_override`) lifts hold and conflicting claims only. It cannot authorize a broken seal or invalid brief. Supply nonempty owner words without credentials. The local append-only audit records the run, UTC time and SHA-256 of the words for comparison, keeping private text out of logs, specs and Dashboard. The status webhook immediately receives a `needed-now` need. Delivery failure is recorded locally in `health-alerts.log` and on stderr. Use the existing private status env file or environment for authentication.
 
 ## Merge check

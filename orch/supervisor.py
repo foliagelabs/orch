@@ -580,7 +580,7 @@ def steer_run(
     provider = spec["provider"]
     if provider == "mock":
         provider = spec.get("simulate_provider") or provider
-    with guard.reserve(repo=run["repo"], run_id=run_id, title=title or run["title"], prompt=message,
+    with guard.reserve(store=store, repo=run["repo"], run_id=run_id, title=title or run["title"], prompt=message,
                      provider=provider, original=run.get("prompt") or spec["prompt"], override=guard_override,
                      non_heavy=non_heavy, paths=paths if paths is not None else spec.get("paths")):
         if title is not None:
