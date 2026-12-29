@@ -24,6 +24,7 @@ import sys
 import time
 from typing import Any
 
+from . import guard
 from .clients import EventTracker, build_command, classify_error, drill_in_info, resolve_provider, resolve_selection
 from .config import load_config, setting_bool
 from .push import push_run_best_effort, push_usage_best_effort
@@ -143,6 +144,9 @@ def dispatch_background(
     mock_duration: float = 1.5,
     base_ref: str | None = None,
     auto_push: bool | None = None,
+    guard_override: str | None = None,
+    non_heavy: bool = False,
+    paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create workspace, persist run, and spawn a detached supervisor worker process."""
     provider = resolve_provider(provider)
@@ -152,100 +156,104 @@ def dispatch_background(
     chosen_model, chosen_effort = resolve_selection(provider, mode, model, effort)
     effective_provider = simulate_provider if provider == "mock" and simulate_provider else provider
     run_id = make_run_id(repo_name, effective_provider)
-    workspace_path, branch = prepare_workspace(
-        store_root=store.root,
-        repo_path=repo_path,
-        run_id=run_id,
-        base_ref=base_ref,
-    )
-    dispatcher = (dispatched_by or os.environ.get("ORCH_DISPATCHED_BY") or "").strip()
-    if not dispatcher:
-        if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
-            dispatcher = "Antigravity"
-        elif os.environ.get("CLAUDECODE"):
-            dispatcher = "Claude Code"
-        elif os.environ.get("CODEX_THREAD_ID"):
-            dispatcher = "Codex"
-        else:
-            dispatcher = "CLI"
-
-    run = store.create_run(
-        run_id=run_id,
-        repo=repo_name,
-        repo_path=str(repo_path),
-        workspace_path=str(workspace_path),
-        branch=branch,
-        title=title.strip() or f"{repo_name} ({mode})",
-        provider=effective_provider,
-        model=chosen_model,
-        effort=chosen_effort,
-        mode=mode,
-        isolation=isolation,
-        dispatched_by=dispatcher,
-        prompt=prompt,
-        operator=operator,
-        host=host,
-        drill_in=drill_in_info(effective_provider, run_id),
-        metrics={},
-    )
-
-    spec_dir = store.root / "runs" / run_id
-    spec_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    should_push = auto_push if auto_push is not None else setting_bool("auto_push")
-    spec = {
-        "run_id": run_id,
-        "provider": provider,
-        "display_provider": effective_provider,
-        "mode": mode,
-        "isolation": isolation,
-        "model": chosen_model,
-        "effort": chosen_effort,
-        "max_subagents": max_subagents,
-        "timeout_sec": timeout_sec,
-        "yolo": yolo,
-        "claude_teams": claude_teams,
-        "prompt": prompt,
-        "workspace_path": str(workspace_path),
-        "simulate_provider": simulate_provider,
-        "mock_duration": mock_duration,
-        "auto_push": bool(should_push),
-        "auto_push_explicit": auto_push is not None,
-    }
-    spec_path = spec_dir / "spec.json"
-    spec_path.write_text(json.dumps(spec, indent=2) + "\n")
-
-    log_path = spec_dir / "supervisor.log"
-    env = os.environ.copy()
-    env["ORCH_HOME"] = str(store.root)
-    pkg_root = str(Path(__file__).resolve().parent.parent)
-    env["PYTHONPATH"] = f"{pkg_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_root
-
-    with log_path.open("ab") as log_file:
-        # Detach via a one-shot launcher so the parent never leaks a zombie or ResourceWarning.
-        launcher = (
-            "import subprocess, sys; "
-            "subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, "
-            "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)"
+    with guard.reserve(repo=repo_name, run_id=run_id, title=title, prompt=prompt, provider=effective_provider,
+                     override=guard_override, non_heavy=non_heavy, paths=paths) as claim:
+        workspace_path, branch = prepare_workspace(
+            store_root=store.root,
+            repo_path=repo_path,
+            run_id=run_id,
+            base_ref=base_ref,
         )
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                launcher,
-                sys.executable,
-                "-u",
-                "-m",
-                "orch.supervisor",
-                "--run-spec",
-                str(spec_path),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=log_file,
-            env=env,
-            check=True,
+        dispatcher = (dispatched_by or os.environ.get("ORCH_DISPATCHED_BY") or "").strip()
+        if not dispatcher:
+            if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+                dispatcher = "Antigravity"
+            elif os.environ.get("CLAUDECODE"):
+                dispatcher = "Claude Code"
+            elif os.environ.get("CODEX_THREAD_ID"):
+                dispatcher = "Codex"
+            else:
+                dispatcher = "CLI"
+
+        run = store.create_run(
+            run_id=run_id,
+            repo=repo_name,
+            repo_path=str(repo_path),
+            workspace_path=str(workspace_path),
+            branch=branch,
+            title=title.strip() or f"{repo_name} ({mode})",
+            provider=effective_provider,
+            model=chosen_model,
+            effort=chosen_effort,
+            mode=mode,
+            isolation=isolation,
+            dispatched_by=dispatcher,
+            prompt=prompt,
+            operator=operator,
+            host=host,
+            drill_in=drill_in_info(effective_provider, run_id),
+            metrics={},
         )
-    return run
+
+        spec_dir = store.root / "runs" / run_id
+        spec_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        should_push = auto_push if auto_push is not None else setting_bool("auto_push")
+        spec = {
+            "run_id": run_id,
+            "wip": claim is not None,
+            "paths": paths,
+            "provider": provider,
+            "display_provider": effective_provider,
+            "mode": mode,
+            "isolation": isolation,
+            "model": chosen_model,
+            "effort": chosen_effort,
+            "max_subagents": max_subagents,
+            "timeout_sec": timeout_sec,
+            "yolo": yolo,
+            "claude_teams": claude_teams,
+            "prompt": prompt,
+            "workspace_path": str(workspace_path),
+            "simulate_provider": simulate_provider,
+            "mock_duration": mock_duration,
+            "auto_push": bool(should_push),
+            "auto_push_explicit": auto_push is not None,
+        }
+        spec_path = spec_dir / "spec.json"
+        spec_path.write_text(json.dumps(spec, indent=2) + "\n")
+
+        log_path = spec_dir / "supervisor.log"
+        env = os.environ.copy()
+        env["ORCH_HOME"] = str(store.root)
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = f"{pkg_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_root
+
+        with log_path.open("ab") as log_file:
+            # Detach via a one-shot launcher so the parent never leaks a zombie or ResourceWarning.
+            launcher = (
+                "import subprocess, sys; "
+                "subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, "
+                "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)"
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    launcher,
+                    sys.executable,
+                    "-u",
+                    "-m",
+                    "orch.supervisor",
+                    "--run-spec",
+                    str(spec_path),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file,
+                env=env,
+                check=True,
+            )
+        return run
 
 
 def run_worker_from_spec(
@@ -550,7 +558,10 @@ def retitle_run(store: Store, run_id: str, title: str) -> None:
         store.add_event(run_id, "title", f'Title changed from "{old}" to "{new}"', actor="orch")
 
 
-def steer_run(store: Store, run_id: str, message: str, *, title: str | None = None) -> dict[str, Any]:
+def steer_run(
+    store: Store, run_id: str, message: str, *, title: str | None = None,
+    guard_override: str | None = None, non_heavy: bool = False, paths: list[str] | None = None,
+) -> dict[str, Any]:
     run = store.get_run(run_id)
     if not run:
         raise ValueError(f"Unknown run_id: {run_id}")
@@ -566,10 +577,16 @@ def steer_run(store: Store, run_id: str, message: str, *, title: str | None = No
     # value came from: true may have been a choice, so it stays.
     if not spec.get("auto_push_explicit", bool(spec.get("auto_push"))):
         spec["auto_push"] = setting_bool("auto_push")
-    if title is not None:
-        retitle_run(store, run_id, title)
-    session_id = run.get("session_id") or ""
-    return run_worker_from_spec(store, spec, session_id=session_id, prompt_override=message)
+    provider = spec["provider"]
+    if provider == "mock":
+        provider = spec.get("simulate_provider") or provider
+    with guard.reserve(store=store, repo=run["repo"], run_id=run_id, title=title or run["title"], prompt=message,
+                     provider=provider, original=run.get("prompt") or spec["prompt"], override=guard_override,
+                     non_heavy=non_heavy, paths=paths if paths is not None else spec.get("paths")):
+        if title is not None:
+            retitle_run(store, run_id, title)
+        session_id = run.get("session_id") or ""
+        return run_worker_from_spec(store, spec, session_id=session_id, prompt_override=message)
 
 
 def verify_run(store: Store, run_id: str, command: list[str] | None = None, slots: int = 1) -> dict[str, Any]:
@@ -625,7 +642,15 @@ def main() -> int:
     args = ap.parse_args()
     spec = json.loads(Path(args.run_spec).read_text())
     store = Store()
-    run_worker_from_spec(store, spec)
+    claim = None
+    try:
+        if spec.get("wip"):
+            run = store.get_run(spec["run_id"])
+            claim = guard.claim_path(guard.policy(), run["repo"], spec["run_id"])
+            guard.adopt(claim)
+        run_worker_from_spec(store, spec)
+    finally:
+        guard.release(claim)
     return 0
 
 

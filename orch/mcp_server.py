@@ -22,6 +22,13 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-11-05",
 )
 
+GUARD_OPTIONS = {
+    "guard_override": {"type": "string", "minLength": 1, "description": "Owner words for an audited hold or WIP override"},
+    "non_heavy": {"type": "boolean", "description": "Declare lightweight work during hold"},
+    "paths": {"type": "array", "items": {"type": "string"}, "description": "Repository-relative WIP paths"},
+}
+
+
 TOOLS = [
     {
         "name": "orch_preflight",
@@ -51,6 +58,7 @@ TOOLS = [
                 },
                 "title": {"type": "string"},
                 "prompt": {"type": "string"},
+                **GUARD_OPTIONS,
                 "mode": {"type": "string", "enum": ["solo", "swarm"], "default": "swarm"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
@@ -101,6 +109,7 @@ TOOLS = [
             "properties": {
                 "run_id": {"type": "string"},
                 "message": {"type": "string"},
+                **GUARD_OPTIONS,
                 "title": {"type": "string", "description": "Optional new title for the run"},
             },
         },
@@ -149,6 +158,9 @@ def handle_tool(store: Store, name: str, args: dict[str, Any], default_dispatche
             provider=args.get("provider"),
             title=args["title"],
             prompt=args["prompt"],
+            guard_override=args.get("guard_override"),
+            non_heavy=args.get("non_heavy", False),
+            paths=args.get("paths"),
             mode=args.get("mode", "swarm"),
             isolation=args.get("isolation", "dev"),
             model=args.get("model"),
@@ -179,7 +191,10 @@ def handle_tool(store: Store, name: str, args: dict[str, Any], default_dispatche
             "events": store.list_events(args["run_id"]),
         }
     if name == "orch_steer":
-        return store.to_dashboard_doc(steer_run(store, args["run_id"], args["message"], title=args.get("title")))
+        run = steer_run(store, args["run_id"], args["message"], title=args.get("title"),
+                        guard_override=args.get("guard_override"), non_heavy=args.get("non_heavy", False),
+                        paths=args.get("paths"))
+        return store.to_dashboard_doc(run)
     if name == "orch_verify":
         return verify_run(store, args["run_id"])
     if name == "orch_cancel":

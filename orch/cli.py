@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__
+from . import __version__, merge_guard
 from .board import create_server, is_loopback_host
 from .clients import PROVIDERS, REAL_PROVIDERS, preflight
 from .config import ConfigError, config_path, data_dir, setting, starter_config, tilde, write_starter_config
@@ -156,6 +156,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("providers", nargs="*", choices=PROVIDERS)
     p_pre.add_argument("--json", action="store_true")
 
+    merge = sub.add_parser("merge-check", help="Check lock and review attribution for a PR at its reviewed head")
+    merge.add_argument("--repo", required=True, help="OWNER/REPO")
+    merge.add_argument("--pr", type=_positive_int, required=True)
+    merge.add_argument("--head", default="", help="Full reviewed commit ID")
+    merge.add_argument("--tested-head", help="Commit ID pinned by the merge helper")
+    merge.add_argument("--reviewer", default="", help="Independent reviewer's provider family")
+    merge.add_argument("--maker", default="", help="Maker family for branches without an orch provider")
+
     p_disp = sub.add_parser("dispatch", help="Launch an isolated solo agent or native swarm")
     p_disp.add_argument("--repo", required=True, help="Repo name under the workspace root, or a path")
     p_disp.add_argument("--provider", choices=PROVIDERS, help="Defaults to default_provider from config")
@@ -226,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_steer.add_argument("run_id")
     p_steer.add_argument("message")
     p_steer.add_argument("--title", help="Also give the run a new title")
+
+    for action in (p_disp, p_steer):
+        action.add_argument("--guard-override", metavar="OWNER_WORDS", help="Audit and alarm a hold or WIP override")
+        action.add_argument("--non-heavy", "--read-only", action="store_true", help="Declare lightweight work during hold")
+        action.add_argument("--path", dest="paths", action="append", help="WIP path relative to repo (repeatable)")
 
     p_ver = sub.add_parser("verify", help="Run the workspace's tools/gate.sh under the local build lock")
     p_ver.add_argument("run_id")
@@ -328,6 +341,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.cmd == "merge-check":
+        merge_guard.merge_check(args.repo, args.pr, head=args.head, reviewer=args.reviewer,
+                                maker=args.maker, tested_head=args.tested_head)
+        return 0
+
     if args.cmd == "init":
         root = Path(args.workspace_root).expanduser().resolve() if args.workspace_root else Path.cwd().resolve()
         cfg = starter_config(
@@ -385,6 +403,9 @@ def _run(args: argparse.Namespace) -> int:
             provider=args.provider,
             title=args.title,
             prompt=args.prompt,
+            guard_override=args.guard_override,
+            non_heavy=args.non_heavy,
+            paths=args.paths,
             mode=args.mode,
             isolation=args.isolation,
             model=args.model,
@@ -437,7 +458,8 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "steer":
-        updated = steer_run(store, args.run_id, args.message, title=args.title)
+        updated = steer_run(store, args.run_id, args.message, title=args.title, guard_override=args.guard_override,
+                            non_heavy=args.non_heavy, paths=args.paths)
         print(json.dumps(store.to_dashboard_doc(updated), indent=2))
         return 0
 
