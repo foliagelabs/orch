@@ -125,13 +125,25 @@ flowchart LR
 stateDiagram-v2
     [*] --> starting: dispatch
     starting --> running: supervisor launches the CLI
-    running --> done: result received
+    state "done-unverified" as unverified
+    running --> unverified: successful turn
+    unverified --> done: orch verify passes
+    unverified --> running: orch steer
+    done --> unverified: recheck starts
     running --> failed: error, non-zero exit, or unanswered follow-up
     running --> deadline: timeout exceeded
     running --> cancelled: orch cancel
     done --> running: orch steer
     failed --> running: orch steer
 ```
+
+Every new successful turn, including a review, finishes as `done-unverified`. This is a terminal
+status. A passing `orch verify RUN_ID` records the full Git HEAD and promotes it to `done`. Without
+`tools/gate.sh`, supply a check with `--command`. A failed check or a HEAD change during the check
+leaves the turn unverified. A steer clears the prior gate. Views flag a pass as stale if the workspace
+moves to another commit. Historical rows keep their original status. Check the recorded gate and SHA
+before relying on older results. If you open a PR before verification, put `done-unverified` on the
+first line of its description.
 
 ## Install
 
@@ -247,7 +259,7 @@ Run `orch <command> --help` for every flag.
 | `orch verify RUN_ID [--command CMD ...]` | Run `tools/gate.sh` (or a custom command) in the workspace under a `flock` build lock. |
 | `orch cancel RUN_ID` | Stop an active run (never signals finished runs). |
 | `orch reap [--dry-run] [--json] [--grace-sec SEC] [--stale-sec SEC] [--no-push]` | Mark dead local-host active runs `failed` and report stale remote-host runs as `remote-stale` without mutating them. |
-| `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Skips active runs, uncommitted work, and unpushed commits unless `--force`. |
+| `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Always skips kept workspaces, active runs and running gates. `--force` overrides dirty and unpushed checks. |
 | `orch open RUN_ID [--exec]` | Print (or launch) the native CLI command that resumes the run's session. |
 | `orch board [--host H] [--port P]` | Serve the read-only web board (default `127.0.0.1:4410`). |
 | `orch ui [--session NAME] [--front-door CLI]` | tmux layout: your main CLI on the left, `orch watch` on the right. |
@@ -276,7 +288,19 @@ Default models and reasoning effort are defined in [`orch/clients.py`](orch/clie
 per provider with the `models` config key or per run with `--model` / `--effort`. `--yolo` hands the
 agent your user account without confirmation prompts, so only use it in disposable environments.
 
+Antigravity's default model variants encode effort in the model name. Solo uses high and swarm uses
+xhigh. For a pinned variant, orch omits the redundant `--effort` flag and rejects explicit conflicts.
+Preflight checks model listing, which can succeed even when a specific flag combination is invalid.
+
 ## Configuration
+
+Before reclaiming clones, run `orch prune --dry-run --all-finished` and inspect the skips.
+Configure `"keep_files": ["~/reports/keep.txt", "~/reports/team/keep.txt"]` to protect the union
+of several lists. Each line starts with one workspace name or fragment. Bare entries match a prefix
+or suffix. Use `app-*` for prefix only or `*-1234` for suffix only. Blank lines, `#` comments and notes
+after whitespace are ignored. Unreadable configured lists stop pruning before any deletion.
+Both `done` and `done-unverified` are eligible by default. Use `--status done` for only the former.
+See [consolidating installations and keep lists](GUARDS.md#consolidating-installations).
 
 See [dispatch, steering, merge and session guards](GUARDS.md) for sealed workspaces, policy configuration,
 the offline self-test and the approval-time activation procedure.
@@ -302,6 +326,7 @@ keys that start with `//` are comments.
   "auto_push": false,                   // stream run snapshots during runs
   "hash_salt": "orch:",                 // salt for hashed account identities
   "include_roots": [],                  // usage scope; empty = every local project
+  "keep_files": [],                     // absolute or ~/ paths to prune keep lists
   "project_map": { "~/code/monorepo/services": "services" },  // path prefix -> usage label
   "drives": [                           // drives in machine readings (default: home folder and /)
     { "name": "home", "path": "~", "role": "home", "write_cap_gb": 80 },

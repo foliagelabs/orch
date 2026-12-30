@@ -74,3 +74,46 @@ orch merge-check --repo acme/app --pr 42 --head "$ORCH_REVIEWED_HEAD" \
 ```
 
 The check reads the current GitHub PR via REST and refuses missing or ambiguous item IDs, wrong repositories, unauthorized phases, mismatched heads and invalid families. It never merges. Activation inserts this check with `--tested-head` immediately before the lead squash and both engine merge calls. The installer preserves existing CI checks, head pins, merge body and co-author handling byte for byte.
+
+## Consolidating installations
+
+Run `tools/unify-orch.py` from the reviewed source checkout with the same config and store as the
+services. Inventory PATH, timers, service overrides, wrappers and MCP launch commands first. The tool
+checks every executable named `orch` on PATH. Supply every additional launcher explicitly, including
+both a wrapper and the binary it calls. The example uses synthetic paths.
+
+```sh
+python3 -IB tools/unify-orch.py \
+  --entry /workspace/acme/deploy/monitor/bin/orch \
+  --remote-entry /workspace/acme/legacy/bin/orch \
+  --remote-entry /workspace/acme/scripts/hosts.sh \
+  --keep-file /workspace/acme/reports/keep.txt \
+  --merge-from /workspace/acme/reports/team/keep.txt
+```
+
+Preflight lists missing project keys locally. Review them with all relevant volumes mounted.
+It tests the combined lists with the real `orch prune --all-finished --force --dry-run` in a temporary
+store containing matching workspace names and probes for absent entries. Every name must get a keep
+reason. It leaves the installation, original lists and live database untouched.
+
+The canonical CLI supports local `report-machine` and `sync-usage`. Its `--host` dispatch option labels
+a local run. An SSH fork may also route work, follow remote agents, collect remote results or transfer
+branches. Inventory those users before retirement. **Retiring the SSH entry points disables remote
+control.** The replacement launchers forward only `sync-usage` and local `status` to the canonical CLI.
+They reject dispatch and other operations. Check that the canonical config supplies the intended usage
+settings. This tool does not install software on other machines or port an SSH backend.
+
+After approval, back up the config, keep files, symlinks and launchers privately. Pause scheduling,
+new dispatches, remote followers and maintenance jobs. Drain runs and gates. Activate the guard as
+described above. Repeat the command with `--apply` and, for an approved SSH retirement,
+`--retire-remote`. Apply refuses workers, an unverified lock, an unlisted PATH conflict and a busy
+store. It holds a SQLite write reservation while replacing files atomically one at a time.
+
+Local launchers become symlinks to the canonical `bin/orch`. Old checkout directories stay in place.
+The destination keeps its original lines and gains distinct source lines, including notes and comments.
+Imported lists stay on disk. Their configured entries are replaced by the destination. Unrelated lists
+remain active. Direct future edits to the unified file. Only missing project paths are removed.
+
+Rerun preflight, inspect `orch prune --dry-run --all-finished --json` and restart long-lived clients
+from the canonical checkout before resuming scheduling. If interrupted, repeat the same apply command
+or restore the private backups while scheduling is paused.

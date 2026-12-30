@@ -31,8 +31,8 @@ ADMIN_SCOPE = re.compile(r"^(?:governance|signing|metadata)(?:[- ]only)?[ \t]*(?
 # Match explicit assignments, not a maker's reference to a past review.
 REVIEW = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?(?:please[ \t]+)?"
-    r"(?:(?:second|final|independent(?:ly)?|cross-family|adversarial(?:ly)?|ruthlessly|code)[ \t]+)*"
-    r"(?:re-)?review(?:ing|er)?\b"
+    r"(?:(?:second|third|2nd|peer|final|independent(?:ly)?|cross-family|adversarial(?:ly)?|ruthlessly|code)[ \t]+)*"
+    r"(?:(?:re-?)?review(?:ing|er)?\b|sign-off\b|verify\s+REM-)"
     r"|\breview(?:ing)?\s+REM-\d+|\bREM-\d+[a-z]?\b[: \t-]+review\b"
     r"|\[review\]|\brole:\s*review(?:er)?\b",
     re.I | re.M,

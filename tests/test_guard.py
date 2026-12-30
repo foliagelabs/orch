@@ -210,11 +210,13 @@ class GuardCase(HermeticTestCase):
 
     def test_explicit_review_markers_require_reviewer_family(self):
         for title in ("REM-01a review", "Independent cross-family review, merge", "[REVIEW] patch",
-                      "Re-review: changes", "Second review", "Final review:"):
+                      "Re-review: changes", "Second review", "Final review:", "Third review",
+                      "2nd review", "Peer review:", "Rereview:", "Verify REM-01a", "final sign-off"):
             self.reject("Cross-family", title=title)
         for body in ("Ruthlessly review orch/guard.py", "Context.\nReview the PR.", "Role: reviewer",
                      "Context.\nREVIEW: read the diff", "[review] test", "Notes.\n- Review this",
-                     "Reviewing changes", "Re-review: results", "Second review", "Final review:"):
+                     "Reviewing changes", "Re-review: results", "Second review", "Final review:", "Third review",
+                     "2nd review", "Peer review:", "Rereview:", "Verify REM-01a", "final sign-off"):
             self.reject("Cross-family", TAG + body)
         with self.reserve(title="REM-01a review", provider="claude", original=""):
             pass
@@ -422,7 +424,7 @@ class GuardCase(HermeticTestCase):
             time.sleep(0.05)
         self.assertTrue(adopted)
         self.assertFalse(claim.exists())
-        self.assertEqual(self.store.get_run(rid)["status"], "done")
+        self.assertEqual(self.store.get_run(rid)["status"], "done-unverified")
 
     def test_missing_custom_guard_fails_closed(self):
         self.cfg["dispatch_guard"]["script"] = str(self.base / "missing")
@@ -519,7 +521,7 @@ class GuardCase(HermeticTestCase):
                 run(f"{env} {invoke}")
             helper.write_text('"$HOME/.local/bin/orch" merge-check --pr 8 || exit 3\n')
             for command in ("cat reports/leads/lead-merge.sh", "grep -n merge", "git merge-base main HEAD",
-                            "git stash push", "ls # don't recurse", "orch merge-check --pr 8",
+                            "gh pr list --search merge", "git stash push", "ls # don't recurse", "orch merge-check --pr 8",
                             f"{env} {invoke}", f"env {env} {invoke}", f"export {env}; {invoke}",
                             f"export {env} && {invoke}", f"export ORCH_REVIEWER_FAMILY=claude\n"
                             f"export ORCH_REVIEWED_HEAD={SHA}\n{invoke}", invoke):

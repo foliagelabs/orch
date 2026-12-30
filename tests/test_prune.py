@@ -121,6 +121,28 @@ class TestPrune(HermeticTestCase):
         self.assertTrue((precious / "keep.txt").is_file())
         self.assertTrue(link.is_symlink())
 
+    def test_keeps_precede_even_force_and_all_finished(self):
+        first, second = self.home / "keep", self.base / "keep-more"
+        first.write_text("# ignore\napp-\twhy\n  *beef # suffix\n")
+        second.write_text("exact  with notes\n1234\nother-*\n")
+        self.write_config({"keep_files": ["~/keep", str(second)]})
+        names = ["app-one", "test-beef", "exact", "tail-1234", "other-name"]
+        for name in names + ["free"]:
+            self.make_run(name, status="done-unverified")
+        for dry_run in (True, False):
+            result = prune_workspaces(self.store, dry_run=dry_run, force=True, older_than_days=None)
+            self.assertEqual([item["runId"] for item in result["pruned"]], ["free"])
+            self.assertEqual(self.reasons(result), {name: "protected by keep list" for name in names})
+            self.assertTrue(all((self.workspaces / name).is_dir() for name in names))
+
+    def test_broken_keep_configuration_aborts_before_deletion(self):
+        ws = self.make_run("old")
+        for bad in ("string", [None], ["relative"], ["~/missing"], None):
+            self.write_config({"keep_files": bad})
+            with self.assertRaises(ValueError):
+                prune_workspaces(self.store, force=True)
+            self.assertTrue(ws.exists())
+
     def test_status_parsing_and_cli(self) -> None:
         self.assertEqual(parse_statuses(None), FINISHED_STATUSES)
         self.assertEqual(parse_statuses(" Done,failed,done "), ("done", "failed"))

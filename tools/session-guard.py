@@ -68,8 +68,12 @@ def publication(words: list[str]) -> bool:
                                      "--super-prefix", "--config-env") else 1
         if index < len(args) and args[index] in ("push", "merge", "send-pack", "receive-pack", "update-ref"):
             return True
-    if program == "gh" and "pr" in args and "merge" in args:
-        return True
+    if program == "gh" and "pr" in args:
+        index = args.index("pr") + 1
+        while index < len(args) and args[index].startswith("-"):
+            index += 2 if args[index] in ("-R", "--repo") else 1
+        if index < len(args) and args[index] == "merge":
+            return True
     if any(re.search(r"(?:^|/)(?:merges|git/refs?)(?:[/?#]|$)|/merge(?:[/?#]|$)|mergePullRequest", arg, re.I) for arg in args):
         return True
     # Quoted shell programs and command substitutions can contain more commands.

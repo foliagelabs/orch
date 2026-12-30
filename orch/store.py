@@ -13,10 +13,11 @@ import sqlite3
 from typing import Any, Iterator
 
 from .config import data_dir, setting
+from .workspace import workspace_head
 
 STALE_SECONDS = 120
 ACTIVE_STATUSES = ("starting", "running")
-FINISHED_STATUSES = ("done", "failed", "cancelled", "deadline")
+FINISHED_STATUSES = ("done", "done-unverified", "failed", "cancelled", "deadline")
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -265,6 +266,24 @@ class Store:
             conn.execute(f"UPDATE runs SET {', '.join(cols)} WHERE run_id = ?", vals)
         return self.get_run(run_id)
 
+    def record_gate(self, run: dict[str, Any], gate: dict[str, Any]) -> None:
+        """Publish a gate and status together, only for the turn we checked."""
+        status = run["status"]
+        if status not in FINISHED_STATUSES:
+            raise ValueError("Wait for the run to finish before verifying")
+        if status in ("done", "done-unverified"):
+            status = "done" if gate["status"] == "pass" and gate.get("head") else "done-unverified"
+        with self._connect() as conn:
+            cur = conn.execute(
+                """UPDATE runs SET status = ?, gate_json = ?, updated_at = ?
+                   WHERE run_id = ? AND status = ? AND updated_at = ?
+                     AND COALESCE(NULLIF(turn_started_at, ''), started_at) = ?""",
+                (status, json.dumps(gate, sort_keys=True), utc_now(), run["run_id"],
+                 run["status"], run["updated_at"], run["turn_started_at"]),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("Run changed during verification. Verify the latest turn again.")
+
     def add_event(
         self,
         run_id: str,
@@ -427,6 +446,14 @@ class Store:
             }
             for ev in raw_events
         ]
+        status = "stale" if run.get("stale") else run["status"]
+        gate = run["gate"]
+        if status == "done" and gate.get("head"):
+            # Preserve the recorded result for pruned workspaces. For a live clone
+            # never display an old pass against a manually advanced branch.
+            workspace = Path(run["workspace_path"])
+            if workspace.is_dir() and workspace_head(workspace) != gate["head"]:
+                status, gate = "done-unverified", {**gate, "status": "stale"}
         is_active = run["status"] not in FINISHED_STATUSES and not run.get("ended_at")
         metrics = {**run["metrics"], "elapsedSec": run["elapsed_sec"]}
         if is_active:
@@ -446,7 +473,7 @@ class Store:
             "isolation": run["isolation"],
             "dispatchedBy": run.get("dispatched_by") or "",
             "prompt": (run.get("prompt") or "")[:4000],
-            "status": "stale" if run.get("stale") else run["status"],
+            "status": status,
             "currentStep": run["current_step"],
             "summary": (run["summary"] or "")[:4000],
             "error": run["error"],
@@ -454,7 +481,7 @@ class Store:
             "subagents": run["subagents"],
             "events": serialized_events,
             "metrics": metrics,
-            "gate": run["gate"],
+            "gate": gate,
             "drillIn": run["drill_in"],
             "at": run["started_at"],
             "startedAt": run["started_at"],

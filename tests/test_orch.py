@@ -73,6 +73,26 @@ class TestProviderAdapters(HermeticTestCase):
         self.assertIn("--disable-slash-commands", a_solo)
         self.assertNotIn("--disable-slash-commands", a_swarm)
 
+    def test_agy_variant_does_not_conflict_with_effort(self):
+        for mode, effort in (("solo", "high"), ("swarm", "xhigh")):
+            model, level = resolve_selection("agy", mode)
+            self.assertEqual((model, level), ("gemini-4-neon-" + effort, effort))
+            argv, _ = build_command("agy", mode, "test", run_id="run", model=model, effort=level)
+            self.assertNotIn("--effort", argv)
+            self.assertIn("stream-json", argv)
+        self.write_config({"models": {"agy": "gemini-4-neon-xhigh"}})
+        self.assertEqual(resolve_selection("agy", "solo")[1], "xhigh")
+        argv, _ = build_command("agy", "solo", "test", run_id="run", session_id="s")
+        self.assertNotIn("--effort", argv)
+        self.assertIn("-r", argv)
+        argv, _ = build_command("agy", "solo", "test", run_id="run", model="custom", effort="low")
+        self.assertEqual(argv[argv.index("--effort") + 1], "low")
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            resolve_selection("agy", "solo", model="custom-xhigh", effort="high")
+        agy = EventTracker("agy")
+        agy.feed({"event": "result", "result": {"status": "ERROR", "error": "model conflicts with --effort=high"}})
+        self.assertEqual(agy.problem, "invalid model selection")
+
     def test_non_yolo_headless_flags(self) -> None:
         # Non-yolo defaults avoid the removed --full-auto and blocking accept-edits modes.
         c_solo, _ = build_command("codex", "solo", "hi", run_id="r1")
@@ -234,7 +254,7 @@ class TestOrchestration(HermeticTestCase):
         done = wait_for_runs(self.store, [r1["run_id"], r2["run_id"], r3["run_id"]], timeout_sec=20)
         self.assertEqual(len(done), 3)
         for item in done:
-            self.assertEqual(item["status"], "done", item.get("error"))
+            self.assertEqual(item["status"], "done-unverified", item.get("error"))
             self.assertTrue(item["session_id"])
             self.assertIn(item["metrics"].get("containment"), ("cgroup", "process-group"))
 
@@ -271,10 +291,13 @@ class TestOrchestration(HermeticTestCase):
         gate = verify_run(self.store, r1["run_id"])
         self.assertEqual(gate["status"], "pass")
         self.assertIn("gate-ok", gate["summary"])
+        self.assertEqual(gate["head"], subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ws_path, text=True).strip())
+        self.assertEqual(self.store.get_run(r1["run_id"])["status"], "done")
 
         # Multi-turn steering preserves session_id.
         steered = steer_run(self.store, r1["run_id"], "Tighten edge cases")
-        self.assertEqual(steered["status"], "done")
+        self.assertEqual(steered["status"], "done-unverified")
+        self.assertEqual(steered["gate"], {})
         self.assertEqual(steered["session_id"], r1_done["session_id"])
         self.assertIn("steered", steered["summary"])
 
@@ -398,6 +421,8 @@ class TestOrchestration(HermeticTestCase):
             self.assertEqual(headers.get("Authorization"), "Bearer sec")
             self.assertEqual(body[0]["provider"], "claude")
             self.assertEqual(body[0]["mode"], "swarm")
+            self.assertEqual(body[0]["status"], "done-unverified")
+            self.assertNotIn("turnElapsedSec", body[0]["metrics"])
 
             # Orch-run usage aggregation (Antigravity + orch Claude, Codex skipped by default).
             r_agy = dispatch_background(
