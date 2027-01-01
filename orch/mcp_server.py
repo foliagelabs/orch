@@ -10,7 +10,7 @@ from typing import Any
 from . import __version__
 from .clients import PROVIDERS, REAL_PROVIDERS, preflight
 from .store import Store
-from .supervisor import cancel_run, dispatch_background, steer_run, verify_run
+from .supervisor import cancel_run, dispatch_background, record_status_run, steer_run, verify_run
 from .workspace import inspect_workspace
 
 SERVER_NAME = "orch"
@@ -116,11 +116,22 @@ TOOLS = [
     },
     {
         "name": "orch_verify",
-        "description": "Run the repository's tools/gate.sh check inside the run workspace under the build lock.",
+        "description": "Run the repository's tools/gate.sh check inside the run workspace under the build lock "
+                       "of its tier, or record a gate already posted to GitHub for the workspace HEAD.",
         "inputSchema": {
             "type": "object",
             "required": ["run_id"],
-            "properties": {"run_id": {"type": "string"}},
+            "properties": {
+                "run_id": {"type": "string"},
+                "tier": {"type": "integer", "enum": [0, 1, 2],
+                         "description": "0 holds no build lock, 1 and 2 share the two CPU slots (unstated: as 2)"},
+                "gpu": {"type": "boolean", "description": "The gate uses the GPU or a browser: hold its single slot"},
+                "record_status": {"type": "boolean",
+                                  "description": "Run nothing: record the commit status posted on the HEAD if it "
+                                                 "is success"},
+                "repo": {"type": "string", "description": "With record_status: OWNER/REPO (default: the origin)"},
+                "context": {"type": "string", "description": "With record_status: status name (default: check)"},
+            },
         },
     },
     {
@@ -196,7 +207,14 @@ def handle_tool(store: Store, name: str, args: dict[str, Any], default_dispatche
                         paths=args.get("paths"))
         return store.to_dashboard_doc(run)
     if name == "orch_verify":
-        return verify_run(store, args["run_id"])
+        if args.get("record_status"):
+            if args.get("gpu"):
+                raise ValueError("record_status runs no gate: leave out gpu")
+            return record_status_run(store, args["run_id"], repo=args.get("repo"),
+                                     context=args.get("context") or "check", tier=args.get("tier"))
+        if args.get("repo") or args.get("context"):
+            raise ValueError("repo and context belong to record_status")
+        return verify_run(store, args["run_id"], tier=args.get("tier"), gpu=bool(args.get("gpu")))
     if name == "orch_cancel":
         return store.to_dashboard_doc(cancel_run(store, args["run_id"]))
     raise ValueError(f"Unknown tool: {name}")

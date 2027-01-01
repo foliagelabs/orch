@@ -25,7 +25,7 @@ from .prune import DEFAULT_OLDER_THAN_DAYS, format_report, parse_statuses, prune
 from .push import push_to_dashboard, push_usage_to_dashboard
 from .reap import DEFAULT_GRACE_SEC, DEFAULT_HEARTBEAT_GRACE_SEC, DEFAULT_STALE_SEC, format_reap_report, reap_runs
 from .store import Store, parse_utc
-from .supervisor import cancel_run, dispatch_background, steer_run, verify_run
+from .supervisor import cancel_run, dispatch_background, record_status_run, steer_run, verify_run
 from .usage_sync import sync_usage_to_dashboard
 from .watch_events import DEFAULT_INTERVAL_SEC as WATCH_INTERVAL_SEC
 from .watch_events import watch_events
@@ -131,6 +131,16 @@ def _positive_int(raw: str) -> int:
     if value <= 0:
         raise argparse.ArgumentTypeError("must be above 0")
     return value
+
+
+class _OneTier(argparse.Action):
+    """Keep the tier, and refuse a second --tier that names another: the last must not win quietly."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        stated = getattr(namespace, self.dest, None)
+        if stated is not None and stated != values:
+            parser.error(f"conflicting {option_string} values: {stated} and {values}")
+        setattr(namespace, self.dest, values)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -244,9 +254,23 @@ def build_parser() -> argparse.ArgumentParser:
         action.add_argument("--non-heavy", "--read-only", action="store_true", help="Declare lightweight work during hold")
         action.add_argument("--path", dest="paths", action="append", help="WIP path relative to repo (repeatable)")
 
-    p_ver = sub.add_parser("verify", help="Run the workspace's tools/gate.sh under the local build lock")
+    p_ver = sub.add_parser("verify", help="Run the workspace's tools/gate.sh under the build lock of its tier, "
+                                          "or record a gate already posted to GitHub")
     p_ver.add_argument("run_id")
     p_ver.add_argument("--command", dest="verify_cmd", nargs="+", help="Optional override verification command")
+    p_ver.add_argument("--tier", type=int, choices=(0, 1, 2), action=_OneTier,
+                       help="Gate tier: 0 (docs, lists, manifests) holds no build lock, 1 and 2 share the two CPU "
+                            "slots. Unstated means the lock of Tier 2. A tier= in the gate's output is what is "
+                            "recorded")
+    p_ver.add_argument("--gpu", action="store_true",
+                       help="The gate uses the GPU or a browser: also hold the single GPU and browser slot")
+    p_ver.add_argument("--record-status", action="store_true",
+                       help="Run nothing: record the commit status (or check run) posted on the workspace HEAD, "
+                            "only if GitHub reports success for that exact commit")
+    p_ver.add_argument("--repo", dest="status_repo", metavar="OWNER/REPO",
+                       help="With --record-status: the GitHub repository (default: read from the origin)")
+    p_ver.add_argument("--context", dest="status_context", metavar="NAME",
+                       help="With --record-status: the name of the status (default: check)")
 
     p_can = sub.add_parser("cancel", help="Stop an active agent or swarm cleanly")
     p_can.add_argument("run_id")
@@ -468,7 +492,15 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "verify":
-        res = verify_run(store, args.run_id, command=args.verify_cmd)
+        if args.record_status:
+            if args.verify_cmd or args.gpu:
+                raise ValueError("--record-status runs no gate: leave out --command and --gpu")
+            res = record_status_run(store, args.run_id, repo=args.status_repo,
+                                    context=args.status_context or "check", tier=args.tier)
+        elif args.status_repo or args.status_context:
+            raise ValueError("--repo and --context belong to --record-status")
+        else:
+            res = verify_run(store, args.run_id, command=args.verify_cmd, tier=args.tier, gpu=args.gpu)
         print(json.dumps(res, indent=2))
         return 0 if res["status"] == "pass" else 1
 
