@@ -25,7 +25,6 @@ import subprocess
 import sys
 import time
 from typing import Any, Iterator
-from urllib.parse import quote
 
 from . import guard
 from .clients import EventTracker, build_command, classify_error, drill_in_info, resolve_provider, resolve_selection
@@ -33,7 +32,7 @@ from .config import load_config, setting_bool
 from .push import push_run_best_effort, push_usage_best_effort, should_push_run
 from .store import ACTIVE_STATUSES, FINISHED_STATUSES, Store, make_run_id, sanitize_id, utc_now
 from .workspace import (GITHUB_SLUG, build_gate_lock, cpu_gate_lock, github_repo, prepare_workspace,
-                        resolve_repo_path, workspace_head, workspace_tree)
+                        resolve_repo_path, verify_run_lock, workspace_head, workspace_tree)
 
 # After a result in a resumed Claude Code session: how long to wait quietly for one more turn.
 RESULT_GRACE = 3.0
@@ -50,7 +49,9 @@ SWAP_MAX = "512M"
 SCOPE_PREFIX = "orch-"
 
 GATE_TIERS = (0, 1, 2)
-TIER_TOKEN = re.compile(r"(?<![\w.-])tier=(\w+)")
+TIER_TOKEN = re.compile(r"(?<![\w.-])tier=(\w*)", re.IGNORECASE)
+# Pages of 100 read from one GitHub list before the answer is refused as too long to trust.
+GITHUB_PAGES = 20
 
 
 def memory_limits(mode: str) -> tuple[str, str]:
@@ -600,9 +601,18 @@ def steer_run(
 
 
 def gate_tier(text: str) -> int | None:
-    """Tier named by the last ``tier=`` token of a gate's summary output, or None."""
-    found = TIER_TOKEN.findall(text or "")
-    return int(found[-1]) if found and found[-1] in ("0", "1", "2") else None
+    """Tier named by the ``tier=`` tokens of a gate's summary output, or None when there is no token.
+
+    Every token must name the same tier. Output that names two tiers, or one that is not 0, 1 or 2,
+    raises ``ValueError``: no token is picked over another, so a later one cannot hide heavier work.
+    """
+    found = set(TIER_TOKEN.findall(text or ""))
+    if not found:
+        return None
+    if len(found) > 1 or not found <= {"0", "1", "2"}:
+        named = ", ".join(f"tier={token[:12]}" for token in sorted(found)[:6])
+        raise ValueError(f"Gate output must name one tier of 0, 1 or 2, but names: {named}")
+    return int(found.pop())
 
 
 def _check_tier(tier: int | None) -> None:
@@ -633,7 +643,10 @@ def verify_run(store: Store, run_id: str, command: list[str] | None = None, *, t
     is treated as Tier 2. A ``tier=`` token in the gate's own stdout is what the record keeps.
     """
     _check_tier(tier)
-    with _gate_locks(store.root, tier, gpu):
+    if not store.get_run(run_id):
+        raise ValueError(f"Unknown run_id: {run_id}")
+    # One verify of a run at a time: the running marker below stays its owner's until the result is in.
+    with verify_run_lock(store.root, run_id), _gate_locks(store.root, tier, gpu):
         run = store.get_run(run_id)
         if not run:
             raise ValueError(f"Unknown run_id: {run_id}")
@@ -655,15 +668,21 @@ def verify_run(store: Store, run_id: str, command: list[str] | None = None, *, t
             raise ValueError("Run changed before verification")
         store.add_event(run_id, "gate", f"Running verification at {head}", actor="verifier")
         started = time.monotonic()
-        reported = None
+        reported, unclear = None, ""
         try:
             proc = subprocess.run(gate_cmd, cwd=workspace, capture_output=True, text=True,
                                   errors="replace", check=False, timeout=1800)
             code = proc.returncode
             summary = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-8:])[:800]
-            reported = gate_tier(proc.stdout)
+            try:
+                reported = gate_tier(proc.stdout)
+            except ValueError as exc:
+                unclear = str(exc)
             if workspace_head(workspace) != head or workspace_tree(workspace) != tree:
                 code, summary = 1, "Workspace HEAD changed during verification"
+            elif code == 0 and unclear:
+                # Whatever was stated, a pass is not recorded on a tier report that contradicts itself.
+                code, summary = 1, unclear
             elif code == 0 and tier == 0 and reported not in (None, 0):
                 # The gate did heavier work than the caller stated, and it did so outside the build lock.
                 code, summary = 1, (f"Gate reported tier={reported}, but a Tier 0 verify holds no build lock. "
@@ -694,27 +713,46 @@ def _gh_api(path: str) -> dict[str, Any]:
     return data
 
 
+def _gh_rows(path: str, key: str, sha: str = "") -> list[Any]:
+    """Every row of a paged GitHub list. A page that was not read could hold the failure, so an answer
+    that stops short of its own ``total_count`` is refused."""
+    rows: list[Any] = []
+    for page in range(1, GITHUB_PAGES + 1):
+        data = _gh_api(f"{path}per_page=100&page={page}")
+        batch, total = data[key], data["total_count"]
+        if not isinstance(batch, list) or type(total) is not int:
+            raise TypeError(key)
+        if sha and data["sha"] != sha:
+            raise ValueError("GitHub answered for another commit")
+        rows += batch
+        if len(rows) == total:
+            return rows
+        if not batch or len(rows) > total:
+            break
+    raise ValueError("GitHub did not return every commit status")
+
+
 def posted_checks(repo: str, sha: str, context: str) -> list[dict[str, str]]:
     """What GitHub holds under ``context`` for exactly ``sha``: commit statuses first, then check runs.
 
     A gate posted with ``gh api repos/OWNER/REPO/statuses/SHA`` is a commit status. A GitHub Actions
     job of that name is a check run. Each entry carries ``source``, ``state``, ``summary`` and the
     ``command`` that read it. A check run that has not finished is given its status as state.
+
+    Every page of both lists is read and the name is compared without regard to case, as GitHub does
+    for a status context, so a failing ``Check`` is found when ``check`` is asked for.
     """
-    status_path = f"repos/{repo}/commits/{sha}/status?per_page=100"
-    runs_path = (f"repos/{repo}/commits/{sha}/check-runs?check_name={quote(context, safe='')}"
-                 "&filter=latest&per_page=100")
+    status_path = f"repos/{repo}/commits/{sha}/status"
+    runs_path = f"repos/{repo}/commits/{sha}/check-runs?filter=latest"
+    name = context.casefold()
     found: list[dict[str, str]] = []
     try:
-        combined = _gh_api(status_path)
-        if combined["sha"] != sha:
-            raise ValueError("GitHub answered for another commit")
-        for row in combined["statuses"]:
-            if row["context"] == context:
+        for row in _gh_rows(status_path + "?", "statuses", sha):
+            if row["context"].casefold() == name:
                 found.append({"source": "commit-status", "state": str(row["state"]),
                               "summary": str(row.get("description") or ""), "command": f"gh api {status_path}"})
-        for row in _gh_api(runs_path)["check_runs"]:
-            if row["name"] != context:
+        for row in _gh_rows(runs_path + "&", "check_runs"):
+            if row["name"].casefold() != name:
                 continue
             if row["head_sha"] != sha:
                 raise ValueError("GitHub answered for another commit")
@@ -735,6 +773,16 @@ def record_status_run(store: Store, run_id: str, *, repo: str | None = None, con
     ``success``, and there is at least one. Nothing is written on a refusal.
     """
     _check_tier(tier)
+    if not store.get_run(run_id):
+        raise ValueError(f"Unknown run_id: {run_id}")
+    with verify_run_lock(store.root, run_id):
+        gate = _record_status(store, run_id, repo, context, tier)
+    if should_push_run(store, run_id, default_auto_push=setting_bool("auto_push")):
+        push_run_best_effort(store, run_id)
+    return gate
+
+
+def _record_status(store: Store, run_id: str, repo: str | None, context: str, tier: int | None) -> dict[str, Any]:
     run = store.get_run(run_id)
     if not run:
         raise ValueError(f"Unknown run_id: {run_id}")
@@ -762,8 +810,8 @@ def record_status_run(store: Store, run_id: str, *, repo: str | None = None, con
             raise ValueError(f"Commit status {context} is {state} on {head}, not success")
     if workspace_head(workspace) != head or workspace_tree(workspace) != tree:
         raise ValueError("Workspace HEAD changed during verification")
+    reported = gate_tier("\n".join(entry["summary"] for entry in found))
     summary = next((entry["summary"] for entry in found if entry["summary"]), "")[:800]
-    reported = gate_tier(summary)
     gate = {"status": "pass", "source": found[0]["source"], "context": context, "command": found[0]["command"],
             "exitCode": 0, "seconds": round(time.monotonic() - started, 2),
             "summary": summary or f"{context} is success", "checkedAt": utc_now(), "head": head, "treeSha": tree,
@@ -771,8 +819,6 @@ def record_status_run(store: Store, run_id: str, *, repo: str | None = None, con
             "tierSource": "gate" if reported is not None else "" if tier is None else "flag"}
     store.record_gate(run, gate)
     store.add_event(run_id, "gate", f"Recorded posted status {context[:60]} (success) at {head}", actor="verifier")
-    if should_push_run(store, run_id, default_auto_push=setting_bool("auto_push")):
-        push_run_best_effort(store, run_id)
     return gate
 
 

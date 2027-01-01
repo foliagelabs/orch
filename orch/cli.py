@@ -133,6 +133,16 @@ def _positive_int(raw: str) -> int:
     return value
 
 
+class _OneTier(argparse.Action):
+    """Keep the tier, and refuse a second --tier that names another: the last must not win quietly."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        stated = getattr(namespace, self.dest, None)
+        if stated is not None and stated != values:
+            parser.error(f"conflicting {option_string} values: {stated} and {values}")
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="orch",
@@ -248,7 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
                                           "or record a gate already posted to GitHub")
     p_ver.add_argument("run_id")
     p_ver.add_argument("--command", dest="verify_cmd", nargs="+", help="Optional override verification command")
-    p_ver.add_argument("--tier", type=int, choices=(0, 1, 2),
+    p_ver.add_argument("--tier", type=int, choices=(0, 1, 2), action=_OneTier,
                        help="Gate tier: 0 (docs, lists, manifests) holds no build lock, 1 and 2 share the two CPU "
                             "slots. Unstated means the lock of Tier 2. A tier= in the gate's output is what is "
                             "recorded")

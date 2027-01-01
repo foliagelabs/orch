@@ -14,9 +14,10 @@ from _support import HermeticTestCase, make_temp_repo
 from orch import workspace as workspace_module
 from orch.cli import main
 from orch.mcp_server import TOOLS, handle_tool
+from orch.prune import prune_workspaces
 from orch.store import Store
 from orch.supervisor import gate_tier, record_status_run, verify_run
-from orch.workspace import build_gate_lock, cpu_gate_lock, github_repo
+from orch.workspace import build_gate_lock, cpu_gate_lock, github_repo, verify_run_lock
 
 REAL_RUN = subprocess.run
 # Touch our marker, then pass only if the other gate's marker appears while we still run.
@@ -29,6 +30,20 @@ while not peer.exists():
         sys.exit(1)
     time.sleep(0.02)
 print("gate: PASS tier=1")
+"""
+
+
+# Touch our marker, wait for the order to go on, then leave with the exit code we were given.
+HOLD = """import pathlib, sys, time
+started, go_on = (pathlib.Path(arg) for arg in sys.argv[1:3])
+started.touch()
+end = time.monotonic() + 30
+while not go_on.exists():
+    if time.monotonic() > end:
+        sys.exit(9)
+    time.sleep(0.02)
+print("gate: tier=2")
+sys.exit(int(sys.argv[3]))
 """
 
 
@@ -53,7 +68,8 @@ class TieredCase(HermeticTestCase):
         self.addCleanup(self.held.close)
 
     def add_run(self, run_id):
-        ws = make_temp_repo(self.base, name=f"repo-{run_id}")
+        # Where a dispatched run has its clone, so `orch prune` sees these workspaces too.
+        ws = make_temp_repo(self.store.root / "workspaces", name=run_id)
         self.store.create_run(run_id=run_id, repo="app", repo_path="", workspace_path=str(ws),
                               branch=f"orch/{run_id}", title=run_id, provider="mock", model="mock",
                               effort="", mode="solo", isolation="dev")
@@ -223,32 +239,92 @@ class TestTieredVerify(TieredCase):
         self.assertEqual((failed["status"], failed["exitCode"], failed["tier"]), ("fail", 3, 2))
 
     def test_tier_stays_unknown_when_nobody_states_it(self):
-        for command in (None, say("gate: PASS tier=1\n", stream="stderr"), say("gate: PASS tier=7\n")):
+        for command in (None, say("gate: PASS tier=1\n", stream="stderr"), say("gate: PASS frontier=1\n")):
             with self.subTest(command=command):
                 gate = verify_run(self.store, "test", command)
                 self.assertEqual((gate["status"], gate["tier"], gate["tierSource"]), ("pass", None, ""))
         self.assertNotIn("tier", self.store.list_events("test")[-1]["message"])
 
-    def test_gate_tier_reads_the_last_whole_token(self):
+    def test_gate_tier_needs_every_token_to_name_the_same_tier(self):
         for text, tier in (
             ("tier=0", 0),
             ("gate: PASS tier=1 head=abc", 1),
             ("GATE PASS (tier=2, 41s)", 2),
-            ("tier=0\nlater\nsummary tier=2\n", 2),
-            ("tier=2 then tier=9", None),
-            ("tier=3", None),
-            ("tier=12", None),
-            ("tier=1x", None),
-            ("tier=", None),
+            ("shard 1 tier=2\nshard 2 tier=2\nsummary tier=2\n", 2),
+            ("Gate: PASS Tier=1", 1),
+            ("GATE PASS TIER=2", 2),
             ("tier = 1", None),
             ("frontier=1", None),
             ("multi-tier=1", None),
             ("gate.tier=1", None),
+            ("usage: gate.sh [--tier=N]", None),
             ("no summary", None),
             ("", None),
+            (None, None),
         ):
             with self.subTest(text=text):
                 self.assertEqual(gate_tier(text), tier)
+        for text in (
+            "tier=2 then tier=9",
+            "tier=9 then tier=2",
+            "tier=1 tier=0",
+            "tier=0 tier=1",
+            "tier=0\nlater\nsummary tier=2\n",
+            "TIER=2\ntier=0\n",
+            "tier=3",
+            "tier=12",
+            "tier=1x",
+            "tier=02",
+            "tier=",
+            "tier=-1",
+            "tier=0 tier=",
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "must name one tier of 0, 1 or 2"):
+                gate_tier(text)
+
+    def test_contradicting_tier_output_never_passes_as_tier0(self):
+        # Every slot is held: a Tier 0 verify runs all the same, so it must not pass on heavier work.
+        self.hold_cpu_slots()
+        for output in ("gate: PASS tier=2 then tier=9\n", "gate: PASS tier=1 tier=0\n", "tier=0\ngate: PASS tier=2\n",
+                       "tier=2\ngate: PASS tier=0\n", "gate: PASS TIER=2\n", "gate: PASS tier=9\n",
+                       "gate: PASS tier=0 tier=\n"):
+            with self.subTest(output=output):
+                gate = verify_run(self.store, "test", say(output), tier=0)
+                self.assertEqual((gate["status"], gate["exitCode"]), ("fail", 1))
+                self.assertNotEqual((gate["tier"], gate["tierSource"]), (0, "gate"))
+                self.assertEqual(self.run_doc()["status"], "done-unverified")
+                self.assertEqual(self.run_doc()["gate"]["status"], "fail")
+        self.assertIn("must name one tier", verify_run(self.store, "test", say("tier=2 then tier=9\n"), tier=0)["summary"])
+
+    def test_contradicting_tier_output_fails_under_any_stated_tier(self):
+        for tier in (None, 1, 2):
+            with self.subTest(tier=tier):
+                gate = verify_run(self.store, "test", say("gate: PASS tier=1 tier=0\n"), tier=tier)
+                self.assertEqual((gate["status"], gate["tier"]), ("fail", tier))
+                self.assertIn("tier=0, tier=1", gate["summary"])
+                self.assertEqual(self.run_doc()["status"], "done-unverified")
+        # A gate that failed by itself keeps its own last lines.
+        own = verify_run(self.store, "test", [sys.executable, "-c", "print('tier=1 tier=0 broke'); raise SystemExit(4)"])
+        self.assertEqual((own["status"], own["exitCode"], own["summary"]), ("fail", 4, "tier=1 tier=0 broke"))
+
+    def test_cli_refuses_a_second_tier_that_names_another(self):
+        for argv in (["--tier", "2", "--tier", "0"], ["--tier", "0", "--tier", "2"], ["--tier=1", "--tier=0"],
+                     ["--tier", "0", "--command", "true", "--tier", "1"],
+                     ["--record-status", "--repo", "acme/app", "--tier", "2", "--tier", "0"]):
+            err = io.StringIO()
+            with self.subTest(argv=argv), redirect_stderr(err), \
+                 mock.patch("orch.cli.verify_run") as verify, mock.patch("orch.cli.record_status_run") as record:
+                with self.assertRaises(SystemExit) as stop:
+                    main(["verify", "test", *argv])
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("conflicting --tier", err.getvalue())
+                verify.assert_not_called()
+                record.assert_not_called()
+        self.assertEqual(self.run_doc()["gate"], {})
+        with redirect_stdout(io.StringIO()), mock.patch("orch.cli.verify_run") as verify:
+            verify.return_value = {"status": "pass"}
+            self.assertEqual(main(["verify", "test", "--tier", "0", "--tier", "0"]), 0)
+            verify.assert_called_once_with(mock.ANY, "test", command=None, tier=0, gpu=False)
 
     def test_tier0_is_refused_when_the_gate_reports_heavier_work(self):
         for reported in (1, 2):
@@ -297,6 +373,135 @@ class TestTieredVerify(TieredCase):
         self.assertEqual(schema["required"], ["run_id"])
 
 
+class TestOneVerifyPerRun(TieredCase):
+    def setUp(self):
+        super().setUp()
+        self.started, self.go_on = self.base / "started", self.base / "go-on"
+        self.first = {}
+
+    def start_gate(self, exit_code, tier=2):
+        """A gate on run `test` that stays running until `finish` lets it leave with `exit_code`."""
+        command = [sys.executable, "-c", HOLD, str(self.started), str(self.go_on), str(exit_code)]
+
+        def check():
+            try:
+                self.first.update(verify_run(Store(), "test", command, tier=tier))
+            except Exception as exc:  # shown by the assertions on self.first
+                self.first["error"] = repr(exc)
+
+        self.thread = threading.Thread(target=check)
+        self.thread.start()
+        self.addCleanup(self.finish)
+        for _ in range(1500):
+            if self.started.exists() or not self.thread.is_alive():
+                break
+            self.thread.join(0.02)
+        self.assertTrue(self.started.exists(), self.first)
+
+    def finish(self):
+        self.go_on.touch()
+        self.thread.join(60)
+
+    def prune_plan(self):
+        return prune_workspaces(self.store, older_than_days=None, dry_run=True, force=True)
+
+    def test_second_verify_cannot_write_over_a_running_gate(self):
+        self.start_gate(exit_code=1)
+        marker = self.run_doc()["gate"]
+        self.assertEqual((marker["status"], marker["tier"]), ("running", 2))
+        events = self.store.list_events("test")
+        with mock.patch("orch.supervisor.subprocess.run") as launched:
+            for tier in (1, 0, None):
+                with self.subTest(tier=tier), self.assertRaisesRegex(ValueError, "Run test is being verified"):
+                    verify_run(self.store, "test", tier=tier)
+            with self.assertRaisesRegex(ValueError, "Run test is being verified"):
+                record_status_run(self.store, "test", repo="acme/app")
+            launched.assert_not_called()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(main(["verify", "test", "--tier", "1"]), 1)
+        self.assertIn("is being verified", err.getvalue())
+        with self.assertRaisesRegex(ValueError, "is being verified"):
+            handle_tool(self.store, "orch_verify", {"run_id": "test", "tier": 1})
+        # The marker is still the first gate's, so prune keeps the workspace it runs in.
+        self.assertEqual(self.run_doc()["gate"], marker)
+        self.assertEqual(self.run_doc()["status"], "done-unverified")
+        self.assertEqual(self.store.list_events("test"), events)
+        plan = self.prune_plan()
+        self.assertEqual(plan["pruned"], [])
+        self.assertEqual([(item["runId"], item["reason"]) for item in plan["skipped"]],
+                         [("test", "verification in progress")])
+        # The first gate then fails, and its exit code is what the run keeps.
+        self.finish()
+        self.assertEqual((self.first.get("status"), self.first.get("exitCode")), ("fail", 1), self.first)
+        self.assertEqual(self.run_doc()["gate"], self.first)
+        self.assertEqual(self.run_doc()["status"], "done-unverified")
+        # With that gate over, the run can be verified again.
+        self.assertEqual(verify_run(self.store, "test", tier=1)["status"], "pass")
+        self.assertEqual(self.run_doc()["status"], "done")
+
+    def test_passing_first_gate_keeps_its_own_result(self):
+        self.start_gate(exit_code=0)
+        with self.assertRaisesRegex(ValueError, "is being verified"):
+            verify_run(self.store, "test", [sys.executable, "-c", "raise SystemExit(5)"], tier=0)
+        self.finish()
+        self.assertEqual((self.first.get("status"), self.first.get("tier")), ("pass", 2), self.first)
+        self.assertEqual(self.run_doc()["status"], "done")
+
+    def test_other_runs_are_not_held_up(self):
+        self.add_run("peer")
+        self.start_gate(exit_code=0)
+        self.assertEqual(verify_run(self.store, "peer", tier=1)["status"], "pass")
+        with verify_run_lock(self.store.root, "third"):
+            pass
+
+    def test_verify_waiting_for_a_slot_already_holds_the_run(self):
+        self.hold_cpu_slots()
+        with verify_run_lock(self.store.root, "test"):
+            # Refused at once, before any wait for a CPU slot.
+            with mock.patch("orch.workspace.time.sleep", side_effect=Waited):
+                with self.assertRaisesRegex(ValueError, "is being verified"):
+                    verify_run(self.store, "test", tier=2)
+        # While a verify waits for a slot, it holds the run: a second one is refused.
+        seen = []
+
+        def nap(_seconds):
+            with self.assertRaisesRegex(ValueError, "is being verified"):
+                record_status_run(self.store, "test", repo="acme/app")
+            seen.append(self.run_doc()["gate"])
+            self.held.close()
+
+        with mock.patch("orch.workspace.time.sleep", side_effect=nap):
+            self.assertEqual(verify_run(self.store, "test", tier=2)["status"], "pass")
+        self.assertEqual(seen, [{}])
+
+    def test_lock_is_released_when_verify_stops_early(self):
+        (self.ws / "tools/gate.sh").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing tools/gate.sh"):
+            verify_run(self.store, "test")
+        with self.assertRaisesRegex(ValueError, "Expected OWNER/REPO"):
+            record_status_run(self.store, "test", repo="acme")
+        with verify_run_lock(self.store.root, "test"):
+            with self.assertRaisesRegex(ValueError, "is being verified"):
+                with verify_run_lock(self.store.root, "test"):
+                    self.fail("two verifies hold one run")
+        self.assertEqual(verify_run(self.store, "test", say("ok"))["status"], "pass")
+
+    def test_unknown_or_unsafe_run_ids_take_no_lock(self):
+        for run_id in ("missing", "../test", "a/b", "", ".", ".."):
+            with self.subTest(run_id=run_id):
+                with self.assertRaisesRegex(ValueError, "Unknown run_id"):
+                    verify_run(self.store, run_id)
+                with self.assertRaisesRegex(ValueError, "Unknown run_id"):
+                    record_status_run(self.store, run_id, repo="acme/app")
+        for run_id in ("../test", "a/b", "/tmp/x", "", ".", ".."):
+            with self.subTest(lock=run_id), self.assertRaisesRegex(ValueError, "Unknown run_id"):
+                with verify_run_lock(self.store.root, run_id):
+                    self.fail("locked a path outside runs/")
+        self.assertFalse((self.store.root / "runs").exists())
+        self.assertEqual(sorted(path.name for path in self.store.root.rglob("verify.lock")), [])
+
+
 class TestRecordStatus(TieredCase):
     def setUp(self):
         super().setUp()
@@ -305,8 +510,8 @@ class TestRecordStatus(TieredCase):
         self.asked = []
         self.other = []
 
-    def github(self, statuses=(), check_runs=(), sha=None, broken=None):
-        """Answer `gh api` from memory and let every other command (git) through."""
+    def github(self, statuses=(), check_runs=(), sha=None, broken=None, status_total=None, runs_total=None):
+        """Answer `gh api` from memory, 100 rows to a page, and let every other command (git) through."""
         def run(cmd, *args, **kwargs):
             if list(cmd[:2]) != ["gh", "api"]:
                 self.other.append(list(cmd))
@@ -318,11 +523,20 @@ class TestRecordStatus(TieredCase):
                 return mock.Mock(stdout="<html>")
             if broken == "list":
                 return mock.Mock(stdout="[]")
-            asked_sha = cmd[2].split("/commits/")[1].split("/")[0]
-            if "/check-runs" in cmd[2]:
-                return mock.Mock(stdout=json.dumps({"total_count": len(check_runs), "check_runs": list(check_runs)}))
+            path, query = cmd[2].split("?")
+            asked_sha = path.split("/commits/")[1].split("/")[0]
+            params = dict(pair.split("=") for pair in query.split("&"))
+            self.assertEqual(params["per_page"], "100")
+            first = (int(params["page"]) - 1) * 100
+            if path.endswith("/check-runs"):
+                self.assertEqual(params["filter"], "latest")
+                rows = list(check_runs)
+                return mock.Mock(stdout=json.dumps({"total_count": len(rows) if runs_total is None else runs_total,
+                                                    "check_runs": rows[first:first + 100]}))
+            rows = list(statuses)
             return mock.Mock(stdout=json.dumps({"sha": sha or asked_sha, "state": "success",
-                                                "statuses": list(statuses)}))
+                                                "total_count": len(rows) if status_total is None else status_total,
+                                                "statuses": rows[first:first + 100]}))
         return mock.patch("orch.supervisor.subprocess.run", side_effect=run)
 
     def status(self, state="success", context="check", description="local-ci auto passed in 41s"):
@@ -351,14 +565,14 @@ class TestRecordStatus(TieredCase):
         self.assertEqual(run["gate"], gate)
         self.assertEqual((gate["status"], gate["head"], gate["treeSha"]), ("pass", self.head, self.tree))
         self.assertEqual((gate["source"], gate["context"], gate["exitCode"]), ("commit-status", "check", 0))
-        self.assertEqual(gate["command"], f"gh api repos/acme/app/commits/{self.head}/status?per_page=100")
+        self.assertEqual(gate["command"], f"gh api repos/acme/app/commits/{self.head}/status")
         self.assertEqual(gate["summary"], "local-ci auto passed in 41s")
         self.assertIsInstance(gate["seconds"], float)
         self.assertEqual((gate["tier"], gate["tierSource"]), (None, ""))
         # Both places were read, each for the full commit id, and no gate was launched.
         self.assertEqual([path for path, _ in self.asked],
-                         [f"repos/acme/app/commits/{self.head}/status?per_page=100",
-                          f"repos/acme/app/commits/{self.head}/check-runs?check_name=check&filter=latest&per_page=100"])
+                         [f"repos/acme/app/commits/{self.head}/status?per_page=100&page=1",
+                          f"repos/acme/app/commits/{self.head}/check-runs?filter=latest&per_page=100&page=1"])
         for _, kwargs in self.asked:
             self.assertEqual((kwargs["check"], kwargs["timeout"]), (True, 20))
         self.assertTrue(self.other)
@@ -376,6 +590,7 @@ class TestRecordStatus(TieredCase):
         for description, stated, expected in (
             ("local-ci passed tier=0 in 12s", None, (0, "gate")),
             ("local-ci passed tier=1 in 12s", 2, (1, "gate")),
+            ("local-ci passed Tier=2 in 12s", 0, (2, "gate")),
             ("local-ci auto passed in 41s", 1, (1, "flag")),
             ("", 2, (2, "flag")),
         ):
@@ -389,14 +604,15 @@ class TestRecordStatus(TieredCase):
         with self.github(check_runs=[self.check_run(name="lint", conclusion="failure"), self.check_run()]):
             gate = record_status_run(self.store, "test", repo="acme/app")
         self.assertEqual((gate["status"], gate["source"], gate["summary"]), ("pass", "check-run", "All steps passed"))
-        self.assertIn(f"commits/{self.head}/check-runs?check_name=check", gate["command"])
+        self.assertEqual(gate["command"], f"gh api repos/acme/app/commits/{self.head}/check-runs?filter=latest")
         self.assertEqual(self.run_doc()["status"], "done")
 
     def test_other_context_is_asked_for_by_name(self):
         with self.github([self.status(), self.status(context="ci / gate (3.12)")]):
             gate = record_status_run(self.store, "test", repo="acme/app", context="ci / gate (3.12)")
         self.assertEqual(gate["context"], "ci / gate (3.12)")
-        self.assertIn("check_name=ci%20%2F%20gate%20%283.12%29&", self.asked[1][0])
+        # The name goes into no URL: both lists are read whole and compared here.
+        self.assertFalse([path for path, _ in self.asked if "gate" in path or "3.12" in path])
         with self.github([self.status()]):
             self.store.update_run("test", status="done-unverified", gate={})
             self.refused("No commit status gate on", context="gate")
@@ -540,6 +756,89 @@ class TestRecordStatus(TieredCase):
         self.assertEqual(github_repo(self.base / "absent", self.ws), "")
         git(repo, "remote", "set-url", "origin", "git@github.com:acme/app.git")
         self.assertEqual(github_repo(self.ws, repo), "acme/app")
+
+    def test_contradicting_tier_in_the_description_is_refused(self):
+        for description in ("local-ci tier=2 then tier=9", "tier=1 tier=0", "tier=7"):
+            with self.subTest(description=description), self.github([self.status(description=description)]):
+                self.refused("must name one tier of 0, 1 or 2", tier=0)
+        # The status and a check run of the same name must agree as well.
+        with self.github([self.status(description="tier=0")], [self.check_run(title="tier=2")]):
+            self.refused("tier=0, tier=2")
+
+    def test_name_is_matched_without_regard_to_case(self):
+        # GitHub holds one status for check, Check and CHECK: a failing one in another case still counts.
+        for failing in ("Check", "CHECK", "cHeCk"):
+            with self.subTest(failing=failing), \
+                 self.github([self.status("failure", context=failing)], [self.check_run()]):
+                self.refused(f"Commit status check is failure on {self.head}")
+            with self.subTest(failing_run=failing), \
+                 self.github([self.status()], [self.check_run("failure", name=failing)]):
+                self.refused("is failure on")
+        with self.github([self.status("failure")], [self.check_run()]):
+            self.refused("is failure on", context="Check")
+        with self.github([self.status(context="Check")]):
+            gate = record_status_run(self.store, "test", repo="acme/app")
+        self.assertEqual((gate["status"], gate["source"], gate["context"]), ("pass", "commit-status", "check"))
+        # A name that only resembles it is another status.
+        with self.github([self.status("failure", context="check2"), self.status("failure", context="a check")]):
+            self.store.update_run("test", status="done-unverified", gate={})
+            self.refused("No commit status check on")
+
+    def test_failing_status_on_a_later_page_is_found(self):
+        unrelated = [self.status(context=f"other-{n}") for n in range(100)]
+        with self.github([*unrelated, self.status("failure")], [self.check_run()]):
+            self.refused("Commit status check is failure on")
+        self.assertEqual([path.split("?")[1] for path, _ in self.asked if "/status?" in path],
+                         ["per_page=100&page=1", "per_page=100&page=2"])
+        self.asked.clear()
+        # 250 statuses: the wanted one is the last row of the third page.
+        many = [self.status(context=f"other-{n}") for n in range(249)]
+        with self.github([*many, self.status(description="tier=1")]):
+            gate = record_status_run(self.store, "test", repo="acme/app")
+        self.assertEqual((gate["status"], gate["tier"]), ("pass", 1))
+        self.assertEqual([path.split("?")[1] for path, _ in self.asked if "/status?" in path],
+                         [f"per_page=100&page={page}" for page in (1, 2, 3)])
+
+    def test_failing_check_run_on_a_later_page_is_found(self):
+        unrelated = [self.check_run(name=f"job-{n}") for n in range(100)]
+        with self.github([self.status()], [*unrelated, self.check_run("failure")]):
+            self.refused("Commit status check is failure on")
+        self.assertEqual([path.split("?")[1] for path, _ in self.asked if "/check-runs?" in path],
+                         ["filter=latest&per_page=100&page=1", "filter=latest&per_page=100&page=2"])
+        with self.github(check_runs=[*unrelated, *unrelated, self.check_run()]):
+            self.assertEqual(record_status_run(self.store, "test", repo="acme/app")["source"], "check-run")
+
+    def test_answer_that_stops_short_of_its_total_is_refused(self):
+        unrelated = [self.status(context=f"other-{n}") for n in range(100)]
+        jobs = [self.check_run(name=f"job-{n}") for n in range(100)]
+        for name, answer in (
+            ("statuses end early", self.github([*unrelated, self.status()], status_total=205)),
+            ("first page short", self.github([self.status()], status_total=2)),
+            ("more than promised", self.github([self.status(), self.status(context="x")], status_total=1)),
+            ("check runs end early", self.github([self.status()], [*jobs, self.check_run()], runs_total=300)),
+            ("check runs short", self.github([self.status()], [self.check_run()], runs_total=2)),
+            ("total is no count", self.github([self.status()], status_total="1")),
+            ("total is a flag", self.github([self.status()], status_total=True)),
+        ):
+            with self.subTest(name=name), answer:
+                self.refused("GitHub did not return every commit status|Cannot read the commit status from GitHub")
+        # A list that never ends is given up on after a fixed number of pages.
+        self.asked.clear()
+        endless = [self.status(context=f"other-{n}") for n in range(100 * 21)]
+        with self.github(endless, status_total=10 ** 6):
+            self.refused("GitHub did not return every commit status")
+        self.assertEqual(len(self.asked), 20)
+        with self.github([self.status()]), mock.patch("orch.supervisor.GITHUB_PAGES", 1):
+            self.assertEqual(record_status_run(self.store, "test", repo="acme/app")["status"], "pass")
+
+    def test_missing_total_is_refused(self):
+        def run(cmd, *args, **kwargs):
+            if list(cmd[:2]) != ["gh", "api"]:
+                return REAL_RUN(cmd, *args, **kwargs)
+            return mock.Mock(stdout=json.dumps({"sha": self.head, "statuses": [self.status()], "check_runs": []}))
+
+        with mock.patch("orch.supervisor.subprocess.run", side_effect=run):
+            self.refused("Cannot read the commit status from GitHub")
 
     def test_cli_and_mcp_record_status(self):
         out = io.StringIO()

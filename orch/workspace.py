@@ -204,6 +204,32 @@ def inspect_workspace(workspace_path: Path) -> dict[str, object]:
 
 
 @contextmanager
+def verify_run_lock(store_root: Path, run_id: str) -> Iterator[None]:
+    """Hold the one verification of a run (``runs/<run-id>/verify.lock``), or refuse at once.
+
+    It never waits. A second verify of the same run would write over the running marker of the first
+    and leave the workspace open to ``orch prune`` while that gate still runs. The kernel drops the
+    lock when its holder dies, so a verify that was killed blocks nobody.
+    """
+    if not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError(f"Unknown run_id: {run_id}")
+    run_dir = store_root / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    f = (run_dir / "verify.lock").open("a")
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"Run {run_id} is being verified. Wait for that gate to finish.") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    finally:
+        f.close()
+
+
+@contextmanager
 def cpu_gate_lock(store_root: Path, slots: int = CPU_GATE_SLOTS, timeout: float | None = None) -> Iterator[int]:
     """Hold one of the CPU gate slots (``locks/gate-slot-N.lock``) and yield its number.
 

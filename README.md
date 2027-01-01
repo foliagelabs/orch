@@ -150,8 +150,14 @@ The recorded gate carries `head`, `treeSha` (`git rev-parse HEAD^{tree}`), `tier
 before the gate starts: Tier 0 (docs, lists, manifests) holds no build lock, Tier 1 and Tier 2 share two
 CPU slots, and an unstated tier is locked as Tier 2. When the gate prints a `tier=` token in its stdout
 summary, that value is recorded (`tierSource` is `gate`, else `flag`, or empty when nobody stated one). A
-Tier 0 verify fails if the gate reports Tier 1 or 2, because that work ran outside the lock. Add `--gpu`
-for a gate that uses the GPU or a browser: it also holds their single slot.
+Tier 0 verify fails if the gate reports Tier 1 or 2, because that work ran outside the lock. Every `tier=`
+token in the output must name the same tier of 0, 1 or 2: a gate that names two tiers, or an unknown one,
+fails whatever was stated, and a second `--tier` that names another tier is refused before anything runs.
+Add `--gpu` for a gate that uses the GPU or a browser: it also holds their single slot.
+
+A run has one verification at a time (`runs/RUN_ID/verify.lock`). A second `orch verify` of the same run,
+with or without `--record-status`, is refused at once while the first still runs, so the running gate
+keeps its marker, its workspace stays out of `orch prune`, and its own result is the one recorded.
 
 When a gate already ran elsewhere and posted its result to GitHub (for example `gh api
 repos/OWNER/REPO/statuses/SHA -f state=success -f context=check`, or a GitHub Actions job), record it in
@@ -164,9 +170,10 @@ orch verify RUN_ID --record-status --repo acme/app --context check --tier 1
 
 `orch` asks GitHub (`gh api`) for the commit statuses and check runs of the full workspace HEAD. It records
 a pass only if at least one of them carries that name and every one that does is `success` for exactly
-that commit. Anything else (pending, failed, missing, another commit, no answer) is refused and nothing is
-written. No gate runs and no build lock is held. The tier comes from a `tier=` token in the status
-description, else from `--tier`.
+that commit. Names are compared without regard to case, as GitHub does for a status context, and every
+page of both lists is read. Anything else (pending, failed, missing, another commit, no answer, a list
+that stops short of its own count) is refused and nothing is written. No gate runs and no build lock is
+held. The tier comes from a `tier=` token in the status description, else from `--tier`.
 
 ## Install
 
