@@ -38,6 +38,7 @@ REVIEW = re.compile(
     re.I | re.M,
 )
 TAG = re.compile(r"REMEDIATION: ([A-Za-z0-9_-]+)")
+ROADMAP_TAG = re.compile(r"[ \t]*([A-Z][A-Z0-9]*-[MP][0-9]+(?:\.P?[0-9]+)?)(?![\w-]|\.\w)")
 
 
 class Refused(ValueError):
@@ -226,6 +227,35 @@ def _tag(text: str) -> str:
     return match[1] if match else ""
 
 
+def _roadmap_rows(data: object, key: str) -> Iterator[dict]:
+    rows = data.get(key) if isinstance(data, dict) else None
+    if isinstance(rows, list):
+        yield from (row for row in rows if isinstance(row, dict))
+
+
+def _roadmap_item(prompt: str) -> str:
+    """Verify an explicit unlocked tag without imposing phase order across domains."""
+    match = ROADMAP_TAG.match(prompt)
+    if not match:
+        return ""
+    tag = match[1]
+    files = list((workspace_root() / "architecture/roadmap").glob("*.json"))
+    if not files:
+        return ""
+    for path in files:
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+        except (OSError, ValueError, RecursionError):
+            # An unreadable domain cannot verify an ID or block unrelated domains.
+            continue
+        for milestone in _roadmap_rows(data, "milestones"):
+            if milestone.get("id") == tag or any(p.get("id") == tag for p in _roadmap_rows(milestone, "phases")):
+                return tag
+    raise Refused(f"Unknown roadmap ID {tag}. Use a milestone or phase ID defined in architecture/roadmap/*.json")
+
+
 def _body(prompt: str) -> str:
     return prompt.partition("\n")[2] if _tag(prompt) else prompt
 
@@ -398,6 +428,8 @@ def reserve(*, repo: str, run_id: str, title: str, prompt: str, provider: str, o
         grandfathered = False
         if lock and not wake:
             item, grandfathered = _item(lock, repo, run_id, title, prompt, provider, original)
+        elif not lock and not wake:
+            item = _roadmap_item(prompt)
         if rules and repo in rules["guardedRepos"] and not (wake or grandfathered or _admin_scope(title, prompt)):
             brief = re.sub(r"(?m)^\s*> ?", "", prompt + "\n" + (original or ""))
             if " ".join(rules["requiredParagraph"].split()) not in " ".join(brief.split()):
