@@ -34,6 +34,13 @@ All notable changes to this project are documented in this file. The format foll
   every one named `check` (or `--context`) is `success` for exactly that commit. Names are compared
   without regard to case and every page of both lists is read. Anything else is refused and nothing is
   written. Repositories whose gate posts a commit status no longer stay `done-unverified`.
+- `systemd_slice` setting in `config.json` (default `"foliage-agents.slice"`): every `orch-*.scope` starts
+  inside that slice with `systemd-run --slice=`, so parallel runs share the slice's memory, swap, and CPU
+  ceiling on top of each run's own `MemoryHigh`/`MemoryMax`/`MemorySwapMax`. The default slice is used only
+  where it is installed (a unit file in `~/.config/systemd/user/` or `/etc/systemd/user/`, or a unit known
+  to systemd), so other machines start their scopes exactly as before. A slice named in `config.json` is
+  always used, `""` or `null` turns it off, and a name that is not a plain `*.slice` name is a config
+  error. The slice is recorded as `metrics.slice`, and `orch doctor` names it.
 
 ### Changed
 

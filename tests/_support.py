@@ -37,8 +37,8 @@ def make_temp_repo(root: Path, name: str = "sample-repo") -> Path:
 class HermeticTestCase(unittest.TestCase):
     """Isolated HOME / ORCH_HOME / ORCH_CONFIG_DIR with every ORCH_* and XDG_* override cleared.
 
-    Guarantees tests never read a developer's real config, credentials, or CLI logs and
-    never publish to a configured webhook.
+    Guarantees tests never read a developer's real config, credentials, CLI logs, or system-wide
+    systemd slice units and never publish to a configured webhook.
     """
 
     def setUp(self) -> None:
@@ -59,6 +59,10 @@ class HermeticTestCase(unittest.TestCase):
         os.environ["HOME"] = str(self.home)
         os.environ["ORCH_HOME"] = str(self.orch_home)
         os.environ["ORCH_CONFIG_DIR"] = str(self.config_dir)
+        # A slice unit installed system-wide on the developer's machine must not change a test.
+        units = mock.patch("orch.supervisor.SYSTEM_UNIT_DIRS", ())
+        units.start()
+        self.addCleanup(units.stop)
 
     def write_config(self, cfg: dict, *, directory: Path | None = None) -> Path:
         path = (directory or self.config_dir) / "config.json"

@@ -20,7 +20,7 @@ from . import __version__
 from .clients import REAL_PROVIDERS, preflight
 from .config import ConfigError, config_path, data_dir, load_config, tilde, workspace_root
 from .machine import describe_reading, take_reading
-from .supervisor import probe_systemd_scope
+from .supervisor import probe_systemd_scope, scope_slice, slice_installed
 from .webhook import InsecureWebhook, WebhookNotConfigured, env_file_path, resolve_webhook
 
 MIN_PYTHON = (3, 11)
@@ -63,7 +63,18 @@ def _store_check(root: Path) -> dict[str, str]:
 def _containment_check() -> dict[str, str]:
     systemd_run, why = probe_systemd_scope()
     if systemd_run:
-        return _check("containment", OK, "systemd-run --user --scope: cgroup v2 memory caps per run")
+        detail = "systemd-run --user --scope: cgroup v2 memory caps per run"
+        try:
+            slice_name, problem = scope_slice(systemd_run)
+        except ConfigError:  # the config check reports it
+            return _check("containment", OK, detail)
+        if problem:
+            return _check("containment", WARN, f"{detail}; {problem}")
+        if slice_name and not slice_installed(slice_name):
+            return _check("containment", WARN, f"{detail}; {slice_name} has no unit file, so it sets no shared ceiling")
+        if slice_name:
+            detail += f", all runs together under {slice_name}"
+        return _check("containment", OK, detail)
     status = WARN if sys.platform.startswith("linux") else INFO
     return _check("containment", status, f"process-group fallback, no memory caps ({why})")
 

@@ -347,6 +347,7 @@ keys that start with `//` are comments.
   "default_provider": "claude",         // used when --provider is omitted
   "models": { "codex": "<model-id>" },  // per-provider model overrides
   "memory_limits": { "solo": ["4G", "8G"], "swarm": ["12G", "16G"] },  // [MemoryHigh, MemoryMax]
+  "systemd_slice": "foliage-agents.slice",  // parent slice of every run scope; "" or null turns it off
   "operator": "alice",                  // board grouping (default: login name)
   "host": "dev-workstation",            // board grouping (default: short hostname)
   "machine": "dev-workstation",         // name used in usage rows (default: host)
@@ -416,6 +417,24 @@ read this before you use `--yolo`.
   `systemd-run --user --scope` unit with `MemoryHigh`/`MemoryMax` (solo 4G/8G, swarm 12G/16G, configurable)
   and `MemorySwapMax=512M`, so a runaway swarm is throttled or OOM-killed alone. Elsewhere orch falls back
   to a dedicated process group with no memory caps; `orch doctor` tells you which one you have.
+- **Shared ceiling.** Per-run caps do not stop many parallel runs from filling the machine together. When
+  the slice `foliage-agents.slice` is installed (a unit file in `~/.config/systemd/user/` or
+  `/etc/systemd/user/`, or any unit systemd already knows), every run scope starts with
+  `--slice=foliage-agents.slice`, and the kernel enforces that slice's limits on all runs together as well
+  as each run's own caps. Without the slice nothing changes. `systemd_slice` in `config.json` names another
+  slice, which is then always used, and `""` or `null` turns this off. A name must end in `.slice` and use
+  only letters, digits, `@`, `.`, `_` and `-`. A slice that systemd refuses is left out, and the run records
+  why. systemd reads each `-` in a slice name as nesting, so this slice sits in `foliage.slice`, beside
+  `app.slice`. Example unit (pick limits for your machine, then `systemctl --user daemon-reload`):
+
+  ```ini
+  # ~/.config/systemd/user/foliage-agents.slice
+  [Slice]
+  MemoryHigh=24G
+  MemoryMax=28G
+  MemorySwapMax=1G
+  CPUQuota=1200%
+  ```
 - **Lifecycle.** `--timeout` (default 2400 s) ends runs as `deadline`; `orch cancel` stops the whole scope
   or process group. Finished runs are never signaled, because their PIDs may have been reused.
 - **Approvals.** Without `--yolo`, each CLI runs in its non-interactive auto-approval mode (see
