@@ -6,8 +6,10 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import time
 from typing import Iterator
 
 from .config import workspace_root as configured_workspace_root
@@ -25,6 +27,15 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 done
 exit 0
 """
+
+# CPU gates (Tier 1 and Tier 2) share this many slots. GPU and browser gates keep their own single slot.
+CPU_GATE_SLOTS = 2
+GATE_POLL_SEC = 0.5
+# An origin with credentials in it does not match, so a token never reaches a label or a record.
+GITHUB_ORIGIN = re.compile(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                           r"([^/]+/[^/]+?)(?:\.git)?/?")
+# OWNER/REPO as GitHub writes them. A dot segment would climb out of ``repos/`` in an API path.
+GITHUB_SLUG = re.compile(r"[A-Za-z0-9-]+/(?!\.\.?$)[A-Za-z0-9._-]+")
 
 
 def resolve_repo_path(repo: str, workspace_root: Path | None = None) -> tuple[str, Path]:
@@ -136,6 +147,38 @@ def workspace_head(workspace: Path) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def workspace_tree(workspace: Path) -> str:
+    """Full tree id of HEAD. Two commits with one tree hold the same files."""
+    if not (workspace / ".git").exists():
+        return ""
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--verify", "HEAD^{tree}"], cwd=workspace,
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def github_repo(*checkouts: Path) -> str:
+    """OWNER/REPO of the first checkout whose origin is on GitHub, or "".
+
+    A run workspace is cloned from a local source repository, so its own origin is a path. Pass the
+    workspace first and the source repository after it.
+    """
+    for checkout in checkouts:
+        if not (checkout / ".git").exists():
+            continue
+        try:
+            proc = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=checkout,
+                                  capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        match = GITHUB_ORIGIN.fullmatch(proc.stdout.strip())
+        if match and GITHUB_SLUG.fullmatch(match[1]):
+            return match[1]
+    return ""
+
+
 def inspect_workspace(workspace_path: Path) -> dict[str, object]:
     """Return branch, short status, diffstat, and recent commits for a task workspace."""
     if not workspace_path.is_dir():
@@ -161,8 +204,64 @@ def inspect_workspace(workspace_path: Path) -> dict[str, object]:
 
 
 @contextmanager
+def verify_run_lock(store_root: Path, run_id: str) -> Iterator[None]:
+    """Hold the one verification of a run (``runs/<run-id>/verify.lock``), or refuse at once.
+
+    It never waits. A second verify of the same run would write over the running marker of the first
+    and leave the workspace open to ``orch prune`` while that gate still runs. The kernel drops the
+    lock when its holder dies, so a verify that was killed blocks nobody.
+    """
+    if not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError(f"Unknown run_id: {run_id}")
+    run_dir = store_root / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    f = (run_dir / "verify.lock").open("a")
+    try:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"Run {run_id} is being verified. Wait for that gate to finish.") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    finally:
+        f.close()
+
+
+@contextmanager
+def cpu_gate_lock(store_root: Path, slots: int = CPU_GATE_SLOTS, timeout: float | None = None) -> Iterator[int]:
+    """Hold one of the CPU gate slots (``locks/gate-slot-N.lock``) and yield its number.
+
+    Waits for whichever slot frees first. With ``timeout`` it raises ``TimeoutError`` once that many
+    seconds have passed with every slot held. The files are not those of ``build_gate_lock``, so a CPU
+    gate never waits for a GPU or browser gate, nor the other way round.
+    """
+    locks_dir = store_root / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        for idx in range(max(1, slots)):
+            f = (locks_dir / f"gate-slot-{idx}.lock").open("a")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                continue
+            try:
+                yield idx
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                f.close()
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Every CPU gate slot is held")
+        time.sleep(GATE_POLL_SEC)
+
+
+@contextmanager
 def build_gate_lock(store_root: Path, slots: int = 1) -> Iterator[int]:
-    """Serialize heavy tools/gate.sh or cargo verification runs via local flock."""
+    """Serialize GPU and browser verification runs via local flock (one slot: ``locks/gate-0.lock``)."""
     locks_dir = store_root / "locks"
     locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     slot_count = max(1, slots)

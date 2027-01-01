@@ -145,6 +145,36 @@ moves to another commit. Historical rows keep their original status. Check the r
 before relying on older results. If you open a PR before verification, put `done-unverified` on the
 first line of its description.
 
+The recorded gate carries `head`, `treeSha` (`git rev-parse HEAD^{tree}`), `tier`, `tierSource`, `status`,
+`command`, `seconds` and `summary`. `--tier 0|1|2` states the tier of the change and decides the lock
+before the gate starts: Tier 0 (docs, lists, manifests) holds no build lock, Tier 1 and Tier 2 share two
+CPU slots, and an unstated tier is locked as Tier 2. When the gate prints a `tier=` token in its stdout
+summary, that value is recorded (`tierSource` is `gate`, else `flag`, or empty when nobody stated one). A
+Tier 0 verify fails if the gate reports Tier 1 or 2, because that work ran outside the lock. Every `tier=`
+token in the output must name the same tier of 0, 1 or 2: a gate that names two tiers, or an unknown one,
+fails whatever was stated, and a second `--tier` that names another tier is refused before anything runs.
+Add `--gpu` for a gate that uses the GPU or a browser: it also holds their single slot.
+
+A run has one verification at a time (`runs/RUN_ID/verify.lock`). A second `orch verify` of the same run,
+with or without `--record-status`, is refused at once while the first still runs, so the running gate
+keeps its marker, its workspace stays out of `orch prune`, and its own result is the one recorded.
+
+When a gate already ran elsewhere and posted its result to GitHub (for example `gh api
+repos/OWNER/REPO/statuses/SHA -f state=success -f context=check`, or a GitHub Actions job), record it in
+place of a second run:
+
+```bash
+orch verify RUN_ID --record-status                       # OWNER/REPO read from the origin, status "check"
+orch verify RUN_ID --record-status --repo acme/app --context check --tier 1
+```
+
+`orch` asks GitHub (`gh api`) for the commit statuses and check runs of the full workspace HEAD. It records
+a pass only if at least one of them carries that name and every one that does is `success` for exactly
+that commit. Names are compared without regard to case, as GitHub does for a status context, and every
+page of both lists is read. Anything else (pending, failed, missing, another commit, no answer, a list
+that stops short of its own count) is refused and nothing is written. No gate runs and no build lock is
+held. The tier comes from a `tier=` token in the status description, else from `--tier`.
+
 ## Install
 
 Requirements: Python 3.11+, git, and a POSIX system (Linux, macOS, or WSL2). For real runs, install and
@@ -234,7 +264,7 @@ status to your webhook from MCP-dispatched runs, add `ORCH_PUSH_DASHBOARD=1` to 
 | `orch_status`    | Returns active and recent runs grouped by operator and host, or one run by `run_id`.          |
 | `orch_inspect`   | Returns a run's summary, subagents, git diffstat, and recent events.                          |
 | `orch_steer`     | Sends a follow-up turn to a finished run's session (blocks until the turn completes). Optional `title` renames the run. |
-| `orch_verify`    | Runs the workspace's `tools/gate.sh` under the local build lock.                              |
+| `orch_verify`    | Runs the workspace's `tools/gate.sh` under the build lock of its tier (optional `tier`, `gpu`), or with `record_status` records a `success` status posted on the HEAD (optional `repo`, `context`). |
 | `orch_cancel`    | Stops an active run and its whole cgroup scope or process group.                              |
 
 The server speaks JSON-RPC 2.0 over stdio, negotiates MCP protocol versions `2024-11-05` through
@@ -256,7 +286,8 @@ Run `orch <command> --help` for every flag.
 | `orch watch-events [--run-id ID ...] [--all-runs] [--watch-dir DIR ...] [--state-file FILE] [--interval SEC] [--timeout SEC] [--once] [--stream] [--json]` | Event-driven wakeup emitting `run_ended` (read-only on `state.db`) and `file_ready` JSON events. |
 | `orch inspect RUN_ID` | Run document, workspace diffstat, and events as JSON. |
 | `orch steer RUN_ID MESSAGE [--title TITLE]` | Resume a finished run's session with a [follow-up](#follow-ups) prompt, and optionally rename the run. |
-| `orch verify RUN_ID [--command CMD ...]` | Run `tools/gate.sh` (or a custom command) in the workspace under a `flock` build lock. |
+| `orch verify RUN_ID [--command CMD ...] [--tier 0\|1\|2] [--gpu]` | Run `tools/gate.sh` (or a custom command) in the workspace. Tier 0 holds no build lock, Tier 1 and 2 (and an unstated tier) share two CPU slots, `--gpu` also holds the single GPU and browser slot. |
+| `orch verify RUN_ID --record-status [--repo OWNER/REPO] [--context NAME] [--tier 0\|1\|2]` | Run nothing: record the commit status or check run `check` posted on the workspace HEAD, only if GitHub reports `success` for that exact commit. |
 | `orch cancel RUN_ID` | Stop an active run (never signals finished runs). |
 | `orch reap [--dry-run] [--json] [--grace-sec SEC] [--stale-sec SEC] [--no-push]` | Mark dead local-host active runs `failed` and report stale remote-host runs as `remote-stale` without mutating them. |
 | `orch prune [--older-than-days N] [--status LIST] [--all-finished] [--dry-run] [--force] [--json]` | Delete finished runs' workspaces and report the MB freed. Always skips kept workspaces, active runs and running gates. `--force` overrides dirty and unpushed checks. |
@@ -391,8 +422,11 @@ read this before you use `--yolo`.
   [Providers](#providers-and-swarm-profiles)). With `--yolo`, the CLI's own sandbox and prompts are
   bypassed. `--isolation dev|strict` is currently recorded on the run as a label only and does not change
   behavior yet.
-- **Build lock.** `orch verify` serializes heavy `tools/gate.sh` runs with `flock`, so parallel agents do
-  not thrash the machine with concurrent builds.
+- **Build locks.** `orch verify` limits heavy `tools/gate.sh` runs with `flock`, so parallel agents do
+  not thrash the machine with concurrent builds. Tier 1 and Tier 2 CPU gates share two slots
+  (`locks/gate-slot-0.lock`, `locks/gate-slot-1.lock`) and a third waits for the first that frees. GPU and
+  browser gates (`--gpu`) keep one slot of their own (`locks/gate-0.lock`). Tier 0 checks hold no lock and
+  never queue behind a build.
 - **Web board.** Read-only, bound to `127.0.0.1` by default, rejects foreign `Host` headers (DNS-rebinding
   guard), and sends a strict Content-Security-Policy. It shows prompts and summaries, so orch warns if you
   bind it to another interface.
