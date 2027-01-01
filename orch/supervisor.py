@@ -13,23 +13,27 @@ Containment model:
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
+from urllib.parse import quote
 
 from . import guard
 from .clients import EventTracker, build_command, classify_error, drill_in_info, resolve_provider, resolve_selection
 from .config import load_config, setting_bool
 from .push import push_run_best_effort, push_usage_best_effort, should_push_run
-from .store import ACTIVE_STATUSES, Store, make_run_id, sanitize_id, utc_now
-from .workspace import build_gate_lock, prepare_workspace, resolve_repo_path, workspace_head
+from .store import ACTIVE_STATUSES, FINISHED_STATUSES, Store, make_run_id, sanitize_id, utc_now
+from .workspace import (GITHUB_SLUG, build_gate_lock, cpu_gate_lock, github_repo, prepare_workspace,
+                        resolve_repo_path, workspace_head, workspace_tree)
 
 # After a result in a resumed Claude Code session: how long to wait quietly for one more turn.
 RESULT_GRACE = 3.0
@@ -44,6 +48,9 @@ CGROUP_LIMITS = {
 DEFAULT_LIMITS = ("8G", "12G")
 SWAP_MAX = "512M"
 SCOPE_PREFIX = "orch-"
+
+GATE_TIERS = (0, 1, 2)
+TIER_TOKEN = re.compile(r"(?<![\w.-])tier=(\w+)")
 
 
 def memory_limits(mode: str) -> tuple[str, str]:
@@ -592,9 +599,41 @@ def steer_run(
         return run_worker_from_spec(store, spec, session_id=session_id, prompt_override=message)
 
 
-def verify_run(store: Store, run_id: str, command: list[str] | None = None, slots: int = 1) -> dict[str, Any]:
-    """Verify a finished turn at a stable Git HEAD under the build semaphore."""
-    with build_gate_lock(store.root, slots=slots):
+def gate_tier(text: str) -> int | None:
+    """Tier named by the last ``tier=`` token of a gate's summary output, or None."""
+    found = TIER_TOKEN.findall(text or "")
+    return int(found[-1]) if found and found[-1] in ("0", "1", "2") else None
+
+
+def _check_tier(tier: int | None) -> None:
+    if tier is not None and (type(tier) is not int or tier not in GATE_TIERS):
+        raise ValueError("Tier must be 0, 1 or 2")
+
+
+@contextmanager
+def _gate_locks(store_root: Path, tier: int | None, gpu: bool) -> Iterator[None]:
+    """Tier 0 holds no build lock. Tier 1, Tier 2 and an unstated tier hold one of the CPU slots.
+
+    A gate that uses the GPU or a browser also holds the single slot of ``build_gate_lock``. It is taken
+    first, so a gate waiting for it keeps no CPU slot from the others.
+    """
+    with ExitStack() as stack:
+        if gpu:
+            stack.enter_context(build_gate_lock(store_root, slots=1))
+        if tier != 0:
+            stack.enter_context(cpu_gate_lock(store_root))
+        yield
+
+
+def verify_run(store: Store, run_id: str, command: list[str] | None = None, *, tier: int | None = None,
+               gpu: bool = False) -> dict[str, Any]:
+    """Verify a finished turn at a stable Git HEAD.
+
+    ``tier`` is the caller's statement and decides the lock before the gate starts: an unstated tier
+    is treated as Tier 2. A ``tier=`` token in the gate's own stdout is what the record keeps.
+    """
+    _check_tier(tier)
+    with _gate_locks(store.root, tier, gpu):
         run = store.get_run(run_id)
         if not run:
             raise ValueError(f"Unknown run_id: {run_id}")
@@ -605,32 +644,136 @@ def verify_run(store: Store, run_id: str, command: list[str] | None = None, slot
             raise ValueError("Missing tools/gate.sh. Supply a verification --command.")
         gate_cmd = command or ["sh", "tools/gate.sh"]
         head = workspace_head(workspace)
-        if not head:
+        tree = workspace_tree(workspace)
+        if not head or not tree:
             raise ValueError("Cannot verify a workspace without a Git HEAD")
-        gate = {"status": "running", "command": " ".join(gate_cmd), "checkedAt": utc_now(), "head": head}
+        gate = {"status": "running", "command": " ".join(gate_cmd), "checkedAt": utc_now(), "head": head,
+                "treeSha": tree, "tier": tier, "tierSource": "" if tier is None else "flag"}
         store.record_gate(run, gate)
         checking = store.get_run(run_id)
         if not checking or checking["gate"] != gate:
             raise ValueError("Run changed before verification")
         store.add_event(run_id, "gate", f"Running verification at {head}", actor="verifier")
         started = time.monotonic()
+        reported = None
         try:
             proc = subprocess.run(gate_cmd, cwd=workspace, capture_output=True, text=True,
                                   errors="replace", check=False, timeout=1800)
             code = proc.returncode
             summary = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-8:])[:800]
-            if workspace_head(workspace) != head:
+            reported = gate_tier(proc.stdout)
+            if workspace_head(workspace) != head or workspace_tree(workspace) != tree:
                 code, summary = 1, "Workspace HEAD changed during verification"
+            elif code == 0 and tier == 0 and reported not in (None, 0):
+                # The gate did heavier work than the caller stated, and it did so outside the build lock.
+                code, summary = 1, (f"Gate reported tier={reported}, but a Tier 0 verify holds no build lock. "
+                                    "Verify again without --tier 0.")
         except (OSError, subprocess.TimeoutExpired) as exc:
             code, summary = 1, f"Verification failed ({type(exc).__name__})"
         elapsed = round(time.monotonic() - started, 2)
         result = {**gate, "status": "pass" if code == 0 else "fail", "exitCode": code,
                   "seconds": elapsed, "summary": summary, "checkedAt": utc_now()}
+        if reported is not None:
+            result.update(tier=reported, tierSource="gate")
         store.record_gate(checking, result)
-        store.add_event(run_id, "gate", f"Gate {result['status']} ({elapsed}s)", actor="verifier")
+        known = "" if result["tier"] is None else f", tier {result['tier']}"
+        store.add_event(run_id, "gate", f"Gate {result['status']} ({elapsed}s{known})", actor="verifier")
     if should_push_run(store, run_id, default_auto_push=setting_bool("auto_push")):
         push_run_best_effort(store, run_id)
     return result
+
+
+def _gh_api(path: str) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(["gh", "api", path], capture_output=True, text=True, check=True, timeout=20)
+        data = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ValueError("Cannot read the commit status from GitHub") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Cannot read the commit status from GitHub")
+    return data
+
+
+def posted_checks(repo: str, sha: str, context: str) -> list[dict[str, str]]:
+    """What GitHub holds under ``context`` for exactly ``sha``: commit statuses first, then check runs.
+
+    A gate posted with ``gh api repos/OWNER/REPO/statuses/SHA`` is a commit status. A GitHub Actions
+    job of that name is a check run. Each entry carries ``source``, ``state``, ``summary`` and the
+    ``command`` that read it. A check run that has not finished is given its status as state.
+    """
+    status_path = f"repos/{repo}/commits/{sha}/status?per_page=100"
+    runs_path = (f"repos/{repo}/commits/{sha}/check-runs?check_name={quote(context, safe='')}"
+                 "&filter=latest&per_page=100")
+    found: list[dict[str, str]] = []
+    try:
+        combined = _gh_api(status_path)
+        if combined["sha"] != sha:
+            raise ValueError("GitHub answered for another commit")
+        for row in combined["statuses"]:
+            if row["context"] == context:
+                found.append({"source": "commit-status", "state": str(row["state"]),
+                              "summary": str(row.get("description") or ""), "command": f"gh api {status_path}"})
+        for row in _gh_api(runs_path)["check_runs"]:
+            if row["name"] != context:
+                continue
+            if row["head_sha"] != sha:
+                raise ValueError("GitHub answered for another commit")
+            done = row["status"] == "completed"
+            found.append({"source": "check-run", "state": str(row["conclusion"] if done else row["status"]),
+                          "summary": str((row.get("output") or {}).get("title") or ""),
+                          "command": f"gh api {runs_path}"})
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Cannot read the commit status from GitHub") from exc
+    return found
+
+
+def record_status_run(store: Store, run_id: str, *, repo: str | None = None, context: str = "check",
+                      tier: int | None = None) -> dict[str, Any]:
+    """Record a gate that another party ran and posted to GitHub as this turn's gate, with no second run.
+
+    Refuses unless every commit status and check run named ``context`` on the exact workspace HEAD is
+    ``success``, and there is at least one. Nothing is written on a refusal.
+    """
+    _check_tier(tier)
+    run = store.get_run(run_id)
+    if not run:
+        raise ValueError(f"Unknown run_id: {run_id}")
+    if run["status"] not in FINISHED_STATUSES:
+        raise ValueError("Wait for the run to finish before verifying")
+    workspace = Path(run["workspace_path"])
+    if not workspace.is_dir():
+        raise ValueError(f"Workspace missing: {workspace}")
+    head = workspace_head(workspace)
+    tree = workspace_tree(workspace)
+    if not re.fullmatch("[0-9a-f]{40}", head) or not tree:
+        raise ValueError("Cannot verify a workspace without a Git HEAD")
+    if not isinstance(context, str) or not context.strip() or len(context) > 255:
+        raise ValueError("Expected the name of a commit status, such as check")
+    slug = repo or github_repo(workspace, Path(run["repo_path"] or workspace))
+    if not isinstance(slug, str) or not GITHUB_SLUG.fullmatch(slug):
+        raise ValueError("Expected OWNER/REPO: the origin is not on GitHub, so pass --repo")
+    started = time.monotonic()
+    found = posted_checks(slug, head, context)
+    if not found:
+        raise ValueError(f"No commit status {context} on {head}")
+    for entry in found:
+        if entry["state"] != "success":
+            state = entry["state"] if entry["state"].isidentifier() else "unknown"
+            raise ValueError(f"Commit status {context} is {state} on {head}, not success")
+    if workspace_head(workspace) != head or workspace_tree(workspace) != tree:
+        raise ValueError("Workspace HEAD changed during verification")
+    summary = next((entry["summary"] for entry in found if entry["summary"]), "")[:800]
+    reported = gate_tier(summary)
+    gate = {"status": "pass", "source": found[0]["source"], "context": context, "command": found[0]["command"],
+            "exitCode": 0, "seconds": round(time.monotonic() - started, 2),
+            "summary": summary or f"{context} is success", "checkedAt": utc_now(), "head": head, "treeSha": tree,
+            "tier": tier if reported is None else reported,
+            "tierSource": "gate" if reported is not None else "" if tier is None else "flag"}
+    store.record_gate(run, gate)
+    store.add_event(run_id, "gate", f"Recorded posted status {context[:60]} (success) at {head}", actor="verifier")
+    if should_push_run(store, run_id, default_auto_push=setting_bool("auto_push")):
+        push_run_best_effort(store, run_id)
+    return gate
 
 
 def main() -> int:

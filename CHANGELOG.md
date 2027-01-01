@@ -28,9 +28,21 @@ All notable changes to this project are documented in this file. The format foll
 - `orch watch-events` provides read-only `run_ended` transitions from `state.db` and `file_ready` directory
   watch events, with `--run-id`, `--all-runs`, `--watch-dir`, `--state-file`, `--interval`, `--timeout`,
   `--once`, `--stream`, and `--json`.
+- `orch verify RUN_ID --record-status [--repo OWNER/REPO] [--context NAME]` (MCP: `record_status`) records
+  a gate that another party ran and posted to GitHub, with no second run and no build lock. It asks
+  `gh api` for the commit statuses and check runs of the full workspace HEAD and records a pass only if
+  every one named `check` (or `--context`) is `success` for exactly that commit. Anything else is refused
+  and nothing is written. Repositories whose gate posts a commit status no longer stay `done-unverified`.
 
 ### Changed
 
+- `orch verify` is tier-aware and no longer queues every gate behind one lock for the whole machine.
+  `--tier 0` (docs, lists, manifests) holds no build lock. Tier 1, Tier 2 and an unstated tier share two
+  CPU slots (`locks/gate-slot-0.lock`, `locks/gate-slot-1.lock`), and a waiting gate takes whichever frees
+  first. The single slot `locks/gate-0.lock` is now held only by GPU and browser gates, which ask for it
+  with `--gpu`. The recorded gate gains `tier`, `tierSource` and `treeSha` (`git rev-parse HEAD^{tree}`).
+  A `tier=` token in the gate's stdout summary is what is recorded, and a Tier 0 verify fails when the gate
+  reports Tier 1 or 2. The `orch_verify` MCP tool takes the same `tier` and `gpu`.
 - `orch merge-check` keeps its hard rails after the owner lifts the remediation lock. It used to return
   without reading the PR. It now refuses unless the supplied commits equal the live PR head and the reviewer
   family (`claude`, `codex` or `gemini`) differs from the maker family, which an `orch/<run-id>` branch name
