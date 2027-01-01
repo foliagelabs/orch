@@ -105,6 +105,80 @@ class GuardCase(HermeticTestCase):
         args = dict(repo="app", run_id=rid, title="Task", prompt=TAG + "work", provider="codex")
         return guard.reserve(**dict(args, **kwargs))
 
+    def write_roadmaps(self):
+        directory = self.base / "architecture/roadmap"
+        directory.mkdir(parents=True)
+        app = {"milestones": [
+            {"id": "ACME-M1", "status": "running", "phases": [
+                {"id": "ACME-M1.P1", "items": [{"id": "ACME-M1.P9"}]},
+                {"id": "ACME-M1.P2", "needs": [{"phase": "ACME-M9.P9"}]},
+            ]},
+            {"id": "ACME-M2", "phases": [{"id": "ACME-M2.P3"}]},
+        ]}
+        web = {"milestones": [{"id": "WEB-P1", "phases": [{"id": "WEB-P1.1", "status": "waiting"}]}]}
+        (directory / "acme.json").write_text(json.dumps(app))
+        (directory / "web.json").write_text(json.dumps(web))
+        (directory / "roadmap.v1.schema.json").write_text('{"type": "object"}')
+        return directory
+
+    def without_lock(self):
+        self.write_config({"workspace_root": str(self.base)})
+        self.plan.unlink()
+        self.path.unlink()
+
+    def test_unlocked_roadmap_claims_across_domains(self):
+        self.lift()
+        self.write_roadmaps()
+        for tag, suffix in (("ACME-M1", ""), ("ACME-M1.P2", ": work"), ("ACME-M2.P3", " (task)"),
+                            ("WEB-P1", "\nwork"), ("WEB-P1.1", "\r\nwork")):
+            with self.subTest(tag=tag), self.reserve(tag, prompt=tag + suffix) as claim:
+                self.assertEqual(json.loads(claim.read_text())["item"], tag)
+        self.reject("Unknown roadmap ID WEB-P2.1", "WEB-P2.1\nwork")
+
+    def test_roadmap_without_lock_checks_definitions_before_cloning(self):
+        self.without_lock()
+        directory = self.write_roadmaps()
+        with self.reserve(prompt="ACME-M1.P1\nwork") as claim:
+            self.assertEqual(json.loads(claim.read_text())["item"], "ACME-M1.P1")
+        for tag in ("ACME-M9", "ACME-M9.P9", "ACME-M1.P9", "FAKE-M1.P1", "WEB-P1.10"):
+            with self.subTest(tag=tag):
+                self.reject("Unknown roadmap ID " + tag, tag + ": work")
+        (directory / "acme.json").write_text("{")
+        self.reject("architecture/roadmap/*.json", "ACME-M1.P1\nwork")
+        with self.reserve("two", prompt="WEB-P1.1") as claim:
+            self.assertEqual(json.loads(claim.read_text())["item"], "WEB-P1.1")
+
+    def test_unlocked_legacy_tags_with_and_without_roadmaps(self):
+        self.without_lock()
+        for present in (False, True):
+            if present:
+                self.write_roadmaps()
+            prompts = ("PRIORITY-1", "PIPELINE-E2E", "neither, because this fixes the sample", "Check sample data")
+            for i, prompt in enumerate(prompts):
+                with self.subTest(present=present, prompt=prompt), self.reserve(
+                        f"legacy-{present}-{i}", prompt=prompt + "\nACME-M9.P9") as claim:
+                    self.assertEqual(json.loads(claim.read_text())["item"], "")
+
+    def test_active_lock_requires_remediation_even_with_roadmaps(self):
+        self.write_roadmaps()
+        for prompt in ("ACME-M1", "ACME-M1.P1", "WEB-P1.1", "PRIORITY-1"):
+            self.reject("First line must be REMEDIATION:", prompt)
+        with self.reserve(prompt=TAG + "ACME-M1.P1") as claim:
+            self.assertEqual(json.loads(claim.read_text())["item"], "REM-01a")
+
+    def test_roadmap_ids_preserve_unlocked_safeguards(self):
+        self.lift()
+        self.write_roadmaps()
+        self.reject("U+2014", "ACME-M1.P1\nx\u2014y")
+        with self.assertRaisesRegex(guard.Refused, "verbatim paragraph"), self.reserve(repo="client", prompt="ACME-M1"):
+            pass
+        with self.reserve(prompt="ACME-M1", paths=["src"]):
+            with self.assertRaisesRegex(guard.Refused, "Conflicting"), self.reserve(
+                    "two", prompt="WEB-P1.1", paths=["src/file"]):
+                pass
+        self.hold.touch()
+        self.reject("on hold", "WEB-P1.1")
+
     def finished(self, rid="one", prompt=TAG + "work", repo="app"):
         self.store.create_run(run_id=rid, repo=repo, repo_path=str(self.repo), workspace_path=str(self.repo),
                               branch="orch/" + rid, title="Task", provider="mock", model="mock", effort="",

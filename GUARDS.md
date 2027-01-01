@@ -54,7 +54,11 @@ The hook reads the [Gemini BeforeTool](https://geminicli.com/docs/hooks/referenc
 
 ## Dispatch and steering
 
-Start a brief with exactly `REMEDIATION: REM-01a` (replace with the relevant item). The current phase is the first phase with a status other than `verified_live`. Only signed exceptions may start later work. The repository must belong to the item. Use `Review:` for review titles. Explicit assignments such as `REM-01a review`, `[review]`, `Role: reviewer`, `Re-review:`, `Second review`, `Final review:` and brief lines starting with `- Review` or `Reviewing` also require a listed reviewer independent of all makers. Antigravity maps to Gemini.
+When unlocked, you can start the first line with a milestone or phase ID such as `ACME-M1`, `ACME-M1.P2` or `ACME-P1.1`. If the workspace has `architecture/roadmap/*.json` files, the guard checks the ID against `milestones[].id` and `milestones[].phases[].id` before cloning. It rejects unknown IDs and records verified IDs as the work item. Domains can run in parallel regardless of phase order or status.
+
+Unlocked briefs still accept `PRIORITY-1`, `PIPELINE-E2E`, `neither, because <reason>` and free-form prompts. Without roadmap files, the guard leaves the work item empty. A configured guard still requires its lock file and a verified owner lift to unlock.
+
+While the lock is active, start a brief with exactly `REMEDIATION: REM-01a` (replace with the relevant item). The current phase is the first phase with a status other than `verified_live`. Only signed exceptions may start later work. The repository must belong to the item. Use `Review:` for review titles. Explicit assignments such as `REM-01a review`, `[review]`, `Role: reviewer`, `Re-review:`, `Second review`, `Final review:` and brief lines starting with `- Review` or `Reviewing` also require a listed reviewer independent of all makers. Antigravity maps to Gemini.
 
 A short steer inherits the original in-progress tag or an active signed grandfather mapping. It cannot switch items. Only the run in the configured wake directory’s `lead-run.txt` can receive lightweight wake steers. The guard checks the hourly, completion and inbox templates against the registered run list, stored results and local inbox as applicable. U+2014 is forbidden in both titles and prompts.
 
