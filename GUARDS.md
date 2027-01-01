@@ -73,7 +73,21 @@ orch merge-check --repo acme/app --pr 42 --head "$ORCH_REVIEWED_HEAD" \
   --reviewer "$ORCH_REVIEWER_FAMILY" --maker "$ORCH_MAKER_FAMILY"
 ```
 
-The check reads the current GitHub PR via REST and refuses missing or ambiguous item IDs, wrong repositories, unauthorized phases, mismatched heads and invalid families. It never merges. Activation inserts this check with `--tested-head` immediately before the lead squash and both engine merge calls. The installer preserves existing CI checks, head pins, merge body and co-author handling byte for byte.
+While a lock is active, the check reads the current GitHub PR via REST and refuses missing or ambiguous item IDs, wrong repositories, unauthorized phases, mismatched heads and invalid families. It never merges. Activation inserts this check with `--tested-head` immediately before the lead squash and both engine merge calls. The installer preserves existing CI checks, head pins, merge body and co-author handling byte for byte.
+
+### After an owner lift
+
+A lifted lock removes the item, phase and listed-family rules only. The seal is still verified first, and the check still reads the live PR and refuses unless all of the following hold:
+
+* Every supplied commit (`--head`, `--tested-head`) is the full SHA of the current PR head.
+* The reviewer and maker families are each one of `claude`, `codex` or `gemini` (`agy` and `antigravity` map to `gemini`, case and surrounding whitespace are ignored) and they differ.
+* A branch that begins with an orch run name (`orch/<repo>-<provider>-<date>-<time>-<id>`) names the maker. An explicit `--maker` that disagrees is refused, so the flag cannot relabel an orch branch. Other branches need `--maker`.
+
+`--tier` (`0`, `1` or `2`, default `2`) states the gate tier of the change. Tier 1 and Tier 2 require both `--head` from the independent reviewer and `--tested-head` from the merge helper. Tier 0 (docs, lists, manifests) has no separate review run: the lead who merges belongs to another family than the maker, reads the diff and supplies `--reviewer`, and one pinned commit is enough. The tier is the caller's statement and is not derived from the changed paths here. It never relaxes an active lock.
+
+```sh
+orch merge-check --repo acme/app --pr 42 --tier 0 --tested-head "$SHA" --reviewer gemini
+```
 
 ## Consolidating installations
 

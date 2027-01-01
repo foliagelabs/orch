@@ -156,13 +156,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("providers", nargs="*", choices=PROVIDERS)
     p_pre.add_argument("--json", action="store_true")
 
-    merge = sub.add_parser("merge-check", help="Check lock and review attribution for a PR at its reviewed head")
+    merge = sub.add_parser("merge-check", help="Check head match and cross-family review for a PR, plus lock "
+                                               "rules while a lock is active")
     merge.add_argument("--repo", required=True, help="OWNER/REPO")
     merge.add_argument("--pr", type=_positive_int, required=True)
     merge.add_argument("--head", default="", help="Full reviewed commit ID")
     merge.add_argument("--tested-head", help="Commit ID pinned by the merge helper")
     merge.add_argument("--reviewer", default="", help="Independent reviewer's provider family")
     merge.add_argument("--maker", default="", help="Maker family for branches without an orch provider")
+    merge.add_argument("--tier", type=int, choices=(0, 1, 2), default=2,
+                       help="Gate tier with no active lock: 0 (docs, lists, manifests) accepts one pinned head "
+                            "read by the cross-family lead, 1 and 2 require --head and --tested-head (default: 2)")
 
     p_disp = sub.add_parser("dispatch", help="Launch an isolated solo agent or native swarm")
     p_disp.add_argument("--repo", required=True, help="Repo name under the workspace root, or a path")
@@ -343,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args: argparse.Namespace) -> int:
     if args.cmd == "merge-check":
         merge_guard.merge_check(args.repo, args.pr, head=args.head, reviewer=args.reviewer,
-                                maker=args.maker, tested_head=args.tested_head)
+                                maker=args.maker, tested_head=args.tested_head, tier=args.tier)
         return 0
 
     if args.cmd == "init":

@@ -182,9 +182,12 @@ class GuardCase(HermeticTestCase):
             self.save()
             with self.reserve(original="", prompt="work"):
                 pass
-            merge_guard.merge_check("acme/app", 8)
             check(event)
             gh.assert_not_called()
+            # The owner lift drops the item rules. The merge check still reads the PR and refuses.
+            with self.assertRaisesRegex(guard.Refused, "Cannot verify"):
+                merge_guard.merge_check("acme/app", 8)
+            gh.assert_called_once()
 
     def test_invisible_words_do_not_lift_active_lock(self):
         self.lock.update(liftedBy="owner", liftedWords="\u200b")
@@ -487,6 +490,184 @@ class GuardCase(HermeticTestCase):
             data["head"]["sha"] = "b" * 40
             gh.return_value.stdout = json.dumps(data)
             self.assertTrue(self.cli(*args, "claude")[0])
+
+    def lift(self):
+        self.lock.update(active=False, liftedBy="owner", liftedWords="continue")
+        self.save()
+
+    def pull(self, gh, branch="orch/app-codex-20261229-010000-abcd", sha=SHA, title="Plain title"):
+        gh.return_value.stdout = json.dumps(dict(title=title, head=dict(sha=sha, ref=branch)))
+
+    def refused(self, expected, **kwargs):
+        options = dict(head=SHA, tested_head=SHA, reviewer="claude")
+        with self.assertRaisesRegex(guard.Refused, expected):
+            merge_guard.merge_check("acme/app", 8, **dict(options, **kwargs))
+
+    def test_lifted_lock_refuses_same_family_review(self):
+        self.lift()
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            for provider, reviewers in (("claude", ("claude", "Claude", " claude\n")),
+                                        ("codex", ("codex", "CODEX")),
+                                        ("gemini", ("gemini", "agy", "antigravity", "Antigravity")),
+                                        ("agy", ("agy", "gemini", "antigravity"))):
+                self.pull(gh, f"orch/app-{provider}-20261229-010000-abcd")
+                for reviewer in reviewers:
+                    for tier in merge_guard.TIERS:
+                        with self.subTest(provider=provider, reviewer=reviewer, tier=tier):
+                            self.refused("Cross-family", reviewer=reviewer, tier=tier)
+                            self.refused("Cross-family", reviewer=reviewer, maker=provider, tier=tier)
+                            code, text = self.cli("merge-check", "--repo", "acme/app", "--pr", "8", "--head", SHA,
+                                                  "--tested-head", SHA, "--reviewer", reviewer, "--tier", str(tier))
+                            self.assertEqual(code, 1)
+                            self.assertIn("Cross-family", text)
+            # Without an orch branch the explicit maker attestation is compared instead.
+            self.pull(gh, "topic")
+            for name, same in (("claude", "claude"), ("codex", "Codex"), ("gemini", "agy"), ("antigravity", "gemini")):
+                with self.subTest(maker=name, reviewer=same):
+                    self.refused("Cross-family", maker=name, reviewer=same)
+                    self.refused("Cross-family", maker=name, reviewer=same, tier=0)
+
+    def test_lifted_lock_refuses_spoofed_or_unknown_families(self):
+        self.lift()
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            for branch in ("orch/app-claude-20261229-010000-abcd", "orch/app-claude-20261229-010000-abcd-v2",
+                           "orch/app-codex-claude-20261229-010000-abcd"):
+                self.pull(gh, branch)
+                for tier in merge_guard.TIERS:
+                    with self.subTest(branch=branch, tier=tier):
+                        # The caller names another maker so that a Claude reviewer looks independent.
+                        self.refused("Maker conflicts", maker="codex", reviewer="claude", tier=tier)
+                        self.refused("Maker conflicts", maker="gemini", reviewer="claude", tier=tier)
+                        self.refused("maker family", maker="other", reviewer="codex", tier=tier)
+                        # The branch, not the flag, names the maker.
+                        self.refused("Cross-family", maker="claude", reviewer="claude", tier=tier)
+                        merge_guard.merge_check("acme/app", 8, head=SHA, tested_head=SHA, reviewer="codex",
+                                                maker="claude", tier=tier)
+            self.pull(gh, "orch/app-agy-20261229-010000-abcd")
+            self.refused("Maker conflicts", maker="claude", reviewer="gemini")
+            merge_guard.merge_check("acme/app", 8, head=SHA, tested_head=SHA, reviewer="claude", maker="gemini")
+            for branch in ("topic", "orch/topic", "orch/app-mock-20261229-010000-abcd"):
+                self.pull(gh, branch)
+                with self.subTest(branch=branch):
+                    self.refused("maker family")
+                    self.refused("maker family", maker=" ")
+                    self.refused("maker family", maker="mock")
+                    self.refused("maker family", maker="claude-codex")
+                    self.refused("maker family", maker=None)
+            self.pull(gh)
+            for reviewer in ("", " ", "other", "mock", "claude,codex", None, 7):
+                with self.subTest(reviewer=reviewer):
+                    self.refused("reviewer family", reviewer=reviewer)
+                    self.refused("reviewer family", reviewer=reviewer, tier=0)
+
+    def test_lifted_lock_refuses_head_mismatch(self):
+        self.lift()
+        other = "b" * 40
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            self.pull(gh)
+            for tier in merge_guard.TIERS:
+                with self.subTest(tier=tier):
+                    self.refused("commits differ", tested_head=other, tier=tier)
+                    self.refused("commits differ", head=other, tier=tier)
+                    self.refused("match the PR head", head=other, tested_head=other, tier=tier)
+                    self.refused("match the PR head", head=SHA[:12], tested_head=SHA[:12], tier=tier)
+                    self.refused("match the PR head", head=SHA.upper(), tested_head=SHA.upper(), tier=tier)
+            self.refused("commits differ", tested_head="", tier=0)
+            for tier in (1, 2):
+                with self.subTest(tier=tier):
+                    self.refused("require both", head="", tier=tier)
+                    self.refused("require both", tested_head="", tier=tier)
+                    self.refused("require both", tested_head=None, tier=tier)
+                    self.refused("require both", head="", tested_head=None, tier=tier)
+                    self.refused("require both", head="", tested_head="", tier=tier)
+            self.refused("require both", head="")
+            self.refused("reviewed or tested head", head="", tested_head=None, tier=0)
+            self.refused("match the PR head", head="", tested_head="", tier=0)
+            self.refused("match the PR head", head="", tested_head=other, tier=0)
+            self.refused("match the PR head", head=other, tested_head=None, tier=0)
+            # The PR moved after the review.
+            self.pull(gh, sha=other)
+            for tier in merge_guard.TIERS:
+                self.refused("match the PR head", tier=tier)
+                code, text = self.cli("merge-check", "--repo", "acme/app", "--pr", "8", "--head", SHA,
+                                      "--tested-head", SHA, "--reviewer", "claude", "--tier", str(tier))
+                self.assertEqual(code, 1)
+                self.assertIn("match the PR head", text)
+
+    def test_lifted_lock_accepts_cross_family_merge(self):
+        self.lift()
+        args = ("merge-check", "--repo", "acme/app", "--pr", "8", "--reviewer")
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            for provider, reviewers in (("claude", ("codex", "gemini", "agy", "Antigravity")),
+                                        ("codex", ("claude", "gemini", "agy")),
+                                        ("gemini", ("claude", "codex")), ("agy", ("claude", "Codex"))):
+                self.pull(gh, f"orch/app-{provider}-20261229-010000-abcd")
+                for reviewer in reviewers:
+                    with self.subTest(provider=provider, reviewer=reviewer):
+                        # Tier 1 and Tier 2 (the default) need the reviewed and the tested commit.
+                        self.assertEqual(self.cli(*args, reviewer, "--head", SHA, "--tested-head", SHA), (0, ""))
+                        for tier in ("1", "2"):
+                            self.assertEqual(
+                                self.cli(*args, reviewer, "--head", SHA, "--tested-head", SHA, "--tier", tier), (0, ""))
+                        # Tier 0: the cross-family lead who merges read the diff. One pinned commit is enough.
+                        self.assertEqual(self.cli(*args, reviewer, "--tested-head", SHA, "--tier", "0"), (0, ""))
+                        self.assertEqual(self.cli(*args, reviewer, "--head", SHA, "--tier", "0"), (0, ""))
+                        self.assertEqual(
+                            self.cli(*args, reviewer, "--head", SHA, "--tested-head", SHA, "--tier", "0"), (0, ""))
+                        self.assertEqual(self.cli(*args, reviewer, "--head", SHA, "--tested-head", SHA, "--maker",
+                                                  provider), (0, ""))
+            gh.assert_called_with(["gh", "api", "repos/acme/app/pulls/8"], capture_output=True, text=True,
+                                  check=True, timeout=20)
+            # Other branches rely on the explicit maker attestation. No item ID is needed in the title.
+            self.pull(gh, "topic", title="REM-01a and REM-02 notes")
+            self.assertEqual(self.cli(*args, "gemini", "--maker", "claude", "--head", SHA, "--tested-head", SHA),
+                             (0, ""))
+            self.assertEqual(self.cli(*args, "claude", "--maker", "agy", "--tested-head", SHA, "--tier", "0"), (0, ""))
+
+    def test_lifted_lock_refuses_unverifiable_requests(self):
+        self.lift()
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            self.pull(gh)
+            for tier in (3, -1, True, "0", None, 1.0):
+                with self.subTest(tier=tier):
+                    self.refused("Tier must be", tier=tier)
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                cli.main(["merge-check", "--repo", "acme/app", "--pr", "8", "--head", SHA, "--tested-head", SHA,
+                          "--reviewer", "claude", "--tier", "3"])
+            gh.assert_not_called()
+            with self.assertRaisesRegex(guard.Refused, "OWNER/REPO"):
+                merge_guard.merge_check("app", 8, head=SHA, tested_head=SHA, reviewer="claude")
+            gh.assert_not_called()
+            for stdout in ("", "{", "[]", "{}", json.dumps(dict(title="x", head=dict(ref="topic"))),
+                           json.dumps(dict(title="x", head=dict(sha=None, ref="topic"))),
+                           json.dumps(dict(title="x", head=dict(sha="a" * 39, ref="topic"))),
+                           json.dumps(dict(title="x", head=dict(sha=SHA, ref=None)))):
+                gh.return_value.stdout = stdout
+                for tier in merge_guard.TIERS:
+                    with self.subTest(stdout=stdout, tier=tier):
+                        self.refused("Cannot verify", maker="codex", tier=tier)
+            for error in (OSError("gh"), subprocess.CalledProcessError(1, "gh"), subprocess.TimeoutExpired("gh", 20)):
+                gh.side_effect = error
+                with self.subTest(error=error):
+                    self.refused("Cannot verify")
+                    self.refused("Cannot verify", tier=0)
+
+    def test_tier_never_relaxes_active_lock(self):
+        with mock.patch("orch.merge_guard.subprocess.run") as gh:
+            self.pull(gh, title="REM-01a: work")
+            for tier in merge_guard.TIERS:
+                with self.subTest(tier=tier):
+                    merge_guard.merge_check("acme/app", 8, head=SHA, reviewer="claude", tier=tier)
+                    merge_guard.merge_check("acme/app", 8, head=SHA, tested_head=SHA, reviewer="gemini", tier=tier)
+                    self.refused("match the PR head", head="", tested_head=None, tier=tier)
+                    self.refused("commits differ", head="", tier=tier)
+                    self.refused("Cross-family", reviewer="codex", tier=tier)
+                    self.refused("Maker conflicts", reviewer="claude", maker="claude", tier=tier)
+            self.pull(gh)
+            self.refused("exactly one remediation item", tier=0)
+            self.lock.update(liftedBy="owner", liftedWords="\u200b")
+            self.save()
+            self.refused("exactly one remediation item", tier=0)
 
     def test_workspace_hook(self):
         check = runpy.run_path(str(TOOLS / "session-guard.py"))["check"]

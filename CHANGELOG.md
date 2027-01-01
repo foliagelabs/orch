@@ -31,6 +31,12 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- `orch merge-check` keeps its hard rails after the owner lifts the remediation lock. It used to return
+  without reading the PR. It now refuses unless the supplied commits equal the live PR head and the reviewer
+  family (`claude`, `codex` or `gemini`) differs from the maker family, which an `orch/<run-id>` branch name
+  fixes regardless of `--maker`. The new `--tier` flag (`0`, `1`, `2`, default `2`) lets a Tier 0 change
+  (docs, lists, manifests) merge on one pinned commit read by the cross-family lead. Tier 1 and Tier 2 need
+  both `--head` and `--tested-head`. An active lock behaves as before.
 - A follow-up now reports to the webhook according to the `auto_push` setting of now, unless the choice was
   made when the run was dispatched. Runs from before reporting was switched on therefore report again.
 
