@@ -543,6 +543,33 @@ class GuardCase(HermeticTestCase):
                         self.refused("Cross-family", maker="claude", reviewer="claude", tier=tier)
                         merge_guard.merge_check("acme/app", 8, head=SHA, tested_head=SHA, reviewer="codex",
                                                 maker="claude", tier=tier)
+            # A second run segment appended to a real run name must not replace its maker.
+            for branch in ("orch/app-claude-20261229-010000-abcd-codex-20261230-020000-beef",
+                           "orch/app-codex-20261230-020000-beef-claude-20261229-010000-abcd",
+                           "orch/app-claude-20261229-010000-abcd/x-agy-20261230-020000-beef",
+                           "orch/app-claude-20261229-010000-abcd-v2-codex-20261230-020000-beef-v3"):
+                self.pull(gh, branch)
+                for tier in merge_guard.TIERS:
+                    with self.subTest(branch=branch, tier=tier):
+                        self.refused("Ambiguous orch branch", maker="codex", reviewer="claude", tier=tier)
+                        for maker in ("", "claude", "codex", "gemini"):
+                            for reviewer in ("claude", "codex", "gemini"):
+                                self.refused("Ambiguous orch branch", maker=maker, reviewer=reviewer, tier=tier)
+                        code, text = self.cli("merge-check", "--repo", "acme/app", "--pr", "8", "--head", SHA,
+                                              "--tested-head", SHA, "--maker", "codex", "--reviewer", "claude",
+                                              "--tier", str(tier))
+                        self.assertEqual(code, 1)
+                        self.assertIn("Ambiguous orch branch", text)
+            # Segments of one family leave no doubt about the maker.
+            for branch in ("orch/app-claude-20261229-010000-abcd-claude-20261230-020000-beef",
+                           "orch/app-gemini-20261229-010000-abcd-agy-20261230-020000-beef"):
+                self.pull(gh, branch)
+                named = "claude" if "claude" in branch else "gemini"
+                for tier in merge_guard.TIERS:
+                    with self.subTest(branch=branch, tier=tier):
+                        self.refused("Maker conflicts", maker="codex", reviewer=named, tier=tier)
+                        self.refused("Cross-family", reviewer=named, tier=tier)
+                        merge_guard.merge_check("acme/app", 8, head=SHA, tested_head=SHA, reviewer="codex", tier=tier)
             self.pull(gh, "orch/app-agy-20261229-010000-abcd")
             self.refused("Maker conflicts", maker="claude", reviewer="gemini")
             merge_guard.merge_check("acme/app", 8, head=SHA, tested_head=SHA, reviewer="claude", maker="gemini")

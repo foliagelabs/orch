@@ -81,7 +81,7 @@ A lifted lock removes the item, phase and listed-family rules only. The seal is 
 
 * Every supplied commit (`--head`, `--tested-head`) is the full SHA of the current PR head.
 * The reviewer and maker families are each one of `claude`, `codex` or `gemini` (`agy` and `antigravity` map to `gemini`, case and surrounding whitespace are ignored) and they differ.
-* A branch that begins with an orch run name (`orch/<repo>-<provider>-<date>-<time>-<id>`) names the maker. An explicit `--maker` that disagrees is refused, so the flag cannot relabel an orch branch. Other branches need `--maker`.
+* An `orch/` branch that carries a run name (`orch/<repo>-<provider>-<date>-<time>-<id>`) names the maker. An explicit `--maker` that disagrees is refused, so the flag cannot relabel an orch branch. Every run segment in the name counts: a branch whose segments name different families is refused as ambiguous. Other branches need `--maker`.
 
 `--tier` (`0`, `1` or `2`, default `2`) states the gate tier of the change. Tier 1 and Tier 2 require both `--head` from the independent reviewer and `--tested-head` from the merge helper. Tier 0 (docs, lists, manifests) has no separate review run: the lead who merges belongs to another family than the maker, reads the diff and supplies `--reviewer`, and one pinned commit is enough. The tier is the caller's statement and is not derived from the changed paths here. It never relaxes an active lock.
 

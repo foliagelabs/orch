@@ -15,7 +15,8 @@ FAMILIES = ("claude", "codex", "gemini")
 TIERS = (0, 1, 2)
 # orch branch names include the effective provider. A shared GitHub login
 # alone carries no model attribution. Require explicit evidence for other refs.
-ORCH_BRANCH = re.compile(r"orch/.+-(claude|codex|agy|gemini)-\d{8}-\d{6}-[0-9a-f]+")
+RUN_SEGMENT = r"-(claude|codex|agy|gemini)-\d{8}-\d{6}-[0-9a-f]+"
+ORCH_BRANCH = re.compile(r"orch/.+" + RUN_SEGMENT)
 
 
 def _known_family(value: object, role: str) -> str:
@@ -23,6 +24,20 @@ def _known_family(value: object, role: str) -> str:
     if name not in FAMILIES:
         raise Refused(f"Missing or unknown {role} family")
     return name
+
+
+def _branch_maker(branch: str) -> str:
+    """Maker family named by an orch branch, or "" for other refs.
+
+    Every run segment in the name counts, not only the last one, so a second segment appended to a
+    real run name cannot replace its maker. A name whose segments disagree is refused outright.
+    """
+    if not branch.startswith("orch/"):
+        return ""
+    found = {family(provider) for provider in re.findall(RUN_SEGMENT, branch)}
+    if len(found) > 1:
+        raise Refused("Ambiguous orch branch: run segments name different makers")
+    return found.pop() if found else ""
 
 
 def _check_unlocked(oid: str, branch: str, head: str, tested_head: str | None, reviewer: str, maker: str,
@@ -41,12 +56,11 @@ def _check_unlocked(oid: str, branch: str, head: str, tested_head: str | None, r
         raise Refused("Reviewed and tested commits differ")
     if pins[0] != oid:
         raise Refused("Reviewed head must match the PR head")
-    # A prefix match, so a suffix added to an orch branch name cannot detach it from its maker.
-    match = ORCH_BRANCH.match(branch)
-    if match:
-        if maker and _known_family(maker, "maker") != family(match[1]):
+    named = _branch_maker(branch)
+    if named:
+        if maker and _known_family(maker, "maker") != named:
             raise Refused("Maker conflicts with orch branch")
-        maker = match[1]
+        maker = named
     if _known_family(reviewer, "reviewer") == _known_family(maker, "maker"):
         raise Refused("Cross-family review required: reviewer and maker share a family")
 
