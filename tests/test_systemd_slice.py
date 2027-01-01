@@ -244,6 +244,37 @@ class TestConfiguredSlice(SliceCase):
                     self.assertEqual(meta, {**plain_meta(mode), "slice": name})
                 self.assertEqual(self.systemctl_calls(), [])
 
+    def test_a_configured_slice_is_passed_even_when_every_probe_fails(self) -> None:
+        name = "team-agents.slice"
+        self.write_config({"systemd_slice": name})
+        self.refused.add(name)  # a scope probe inside the slice would be turned down
+
+        def timing_out(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+            if argv[0] == SYSTEMCTL or f"--slice={name}" in argv:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+            return self.fake_run(argv)
+
+        def failing(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+            if argv[0] == SYSTEMCTL or f"--slice={name}" in argv:
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+            return self.fake_run(argv)
+
+        for effect in (self.fake_run, timing_out, failing):
+            for installed in (False, True):
+                for mode in ("solo", "swarm"):
+                    with self.subTest(effect=effect.__name__, installed=installed, mode=mode), mock.patch(
+                        "orch.supervisor.slice_installed", return_value=installed
+                    ) as asked, self.systemd(), mock.patch("orch.supervisor.subprocess.run", side_effect=effect):
+                        self.calls.clear()
+                        prefix, meta = _systemd_prefix("orch-x", mode)
+                        self.assertIn(f"--slice={name}", prefix)
+                        self.assertEqual(prefix, self.sliced_prefix(mode, name))
+                        self.assertEqual(meta, {**plain_meta(mode), "slice": name})
+                        # Nothing was asked that could have talked orch out of the slice.
+                        asked.assert_not_called()
+                        self.assertEqual(self.systemctl_calls(), [])
+                        self.assertFalse([c for c in self.calls if any(a.startswith("--slice=") for a in c)])
+
     def test_a_configured_slice_wins_over_an_installed_default(self) -> None:
         self.install(self.user_units)
         self.write_config({"systemd_slice": "team-agents.slice"})

@@ -423,8 +423,9 @@ read this before you use `--yolo`.
   `--slice=foliage-agents.slice`, and the kernel enforces that slice's limits on all runs together as well
   as each run's own caps. Without the slice nothing changes. `systemd_slice` in `config.json` names another
   slice, which is then always used, and `""` or `null` turns this off. A name must end in `.slice` and use
-  only letters, digits, `@`, `.`, `_` and `-`. A slice that systemd refuses is left out, and the run records
-  why. systemd reads each `-` in a slice name as nesting, so this slice sits in `foliage.slice`, beside
+  only letters, digits, `@`, `.`, `_` and `-`. The default slice is left out if systemd refuses it, and the
+  run records why; a slice named in `config.json` is passed without any probe, so a run can never start
+  outside it. systemd reads each `-` in a slice name as nesting, so this slice sits in `foliage.slice`, beside
   `app.slice`. Example unit (pick limits for your machine, then `systemctl --user daemon-reload`):
 
   ```ini

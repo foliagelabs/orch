@@ -142,12 +142,18 @@ def slice_installed(name: str) -> bool:
 def scope_slice(systemd_run: str) -> tuple[str, str]:
     """(slice that run scopes join, problem); both empty when scopes stay where systemd puts them.
 
-    A slice named in ``config.json`` is always used. The default one is used only where it is
-    installed, so a machine without it starts its scopes exactly as before. A slice that
-    systemd refuses is left out and reported, and the run keeps its own memory caps.
+    A slice named in ``config.json`` is always used, with no probe: a probe that fails or times
+    out must never take a run out from under the shared ceiling its operator asked for. The
+    default one is used only where it is installed, so a machine without it starts its scopes
+    exactly as before; if systemd refuses it, it is left out and reported, and the run keeps
+    its own memory caps.
     """
     name, explicit = configured_slice()
-    if not name or not (explicit or slice_installed(name)):
+    if not name:
+        return "", ""
+    if explicit:
+        return name, ""
+    if not slice_installed(name):
         return "", ""
     try:
         usable = _scope_starts(systemd_run, name)
