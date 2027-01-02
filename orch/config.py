@@ -17,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 APP_NAME = "orch"
@@ -56,6 +57,9 @@ _STRING_KEYS = {
 # Keys that must never live in config.json (they belong in env vars or the status env file).
 _SECRET_KEYS = {"status_token", "token", "write_secret", "status_write_secret", "cf_access_client_secret"}
 _DRIVE_KEYS = {"name", "path", "role", "write_cap_gb", "free"}
+# The name goes to systemd-run as one "--slice=<name>" argument, so nothing else may fit in it.
+_SLICE_NAME = re.compile(r"[A-Za-z0-9@._-]+\.slice")
+SLICE_NAME_MAX = 255
 
 
 class ConfigError(ValueError):
@@ -89,6 +93,16 @@ def config_dir(home: Path | None = None) -> Path:
 
 def config_path(home: Path | None = None) -> Path:
     return config_dir(home) / "config.json"
+
+
+def valid_slice_name(name: Any) -> bool:
+    """Whether ``name`` is safe to hand to systemd as a slice: plain characters, ends in ``.slice``."""
+    return (
+        isinstance(name, str)
+        and len(name) <= SLICE_NAME_MAX
+        and not name.startswith("-")
+        and _SLICE_NAME.fullmatch(name) is not None
+    )
 
 
 def _drives_problem(drives: Any) -> str | None:
@@ -164,6 +178,12 @@ def _validate(cfg: dict[str, Any], path: Path) -> dict[str, Any]:
         )
         if not ok:
             raise bad('"memory_limits" must look like {"solo": ["4G", "8G"], "swarm": ["12G", "16G"]}')
+    slice_name = clean.get("systemd_slice")
+    if slice_name not in (None, "") and not valid_slice_name(slice_name):
+        raise bad(
+            '"systemd_slice" must be a systemd slice name such as "foliage-agents.slice" (letters, digits, '
+            '"@", ".", "_" and "-", ending in ".slice"), or "" to turn it off'
+        )
     if clean.get("drives") is not None:
         problem = _drives_problem(clean["drives"])
         if problem:

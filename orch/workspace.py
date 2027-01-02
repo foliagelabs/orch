@@ -14,6 +14,10 @@ from typing import Iterator
 
 from .config import workspace_root as configured_workspace_root
 
+# Module-local alias so tests can patch the lock-wait sleep without replacing the global
+# time.sleep, which Python 3.11's subprocess.Popen._wait polls with under a timeout.
+_sleep = time.sleep
+
 # POSIX sh (no bashisms) so the guard also works where bash is absent.
 PROTECTED_PRE_PUSH_HOOK = """#!/bin/sh
 # Installed by orch: agents work on orch/<run-id> branches and must never push main/master.
@@ -256,7 +260,7 @@ def cpu_gate_lock(store_root: Path, slots: int = CPU_GATE_SLOTS, timeout: float 
             return
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Every CPU gate slot is held")
-        time.sleep(GATE_POLL_SEC)
+        _sleep(GATE_POLL_SEC)
 
 
 @contextmanager

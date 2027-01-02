@@ -5,7 +5,9 @@ Containment model:
 * Linux with a reachable systemd user manager: every agent runs in a transient
   ``systemd-run --user --scope`` unit with cgroup v2 ``MemoryHigh`` / ``MemoryMax`` /
   ``MemorySwapMax`` caps, so a runaway swarm is throttled/OOM-killed alone instead of
-  taking the workstation down.
+  taking the workstation down. Where the shared parent slice (``foliage-agents.slice`` unless
+  ``systemd_slice`` names another) is installed, every scope joins it, so the kernel also
+  holds all parallel runs together under that slice's ceiling.
 * Everywhere else (macOS, containers, WSL without systemd, CI): agents run in their own
   process group / session (``start_new_session=True``). Cancel and timeouts still kill
   the whole tree, but there are no memory caps.
@@ -47,6 +49,9 @@ CGROUP_LIMITS = {
 DEFAULT_LIMITS = ("8G", "12G")
 SWAP_MAX = "512M"
 SCOPE_PREFIX = "orch-"
+DEFAULT_SLICE = "foliage-agents.slice"
+# Where a slice unit file counts as installed, besides the user's own systemd directory.
+SYSTEM_UNIT_DIRS: tuple[Path, ...] = (Path("/etc/systemd/user"),)
 
 GATE_TIERS = (0, 1, 2)
 TIER_TOKEN = re.compile(r"(?<![\w.-])tier=(\w*)", re.IGNORECASE)
@@ -62,6 +67,19 @@ def memory_limits(mode: str) -> tuple[str, str]:
     return CGROUP_LIMITS.get(mode, DEFAULT_LIMITS)
 
 
+def _scope_starts(systemd_run: str, slice_name: str = "") -> bool:
+    """Whether a transient user scope starts here, inside ``slice_name`` when one is given."""
+    true_bin = shutil.which("true") or "/bin/true"
+    where = [f"--slice={slice_name}"] if slice_name else []
+    probe = subprocess.run(
+        [systemd_run, "--user", "--scope", "--quiet", "--collect", *where, "--", true_bin],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    return probe.returncode == 0
+
+
 def probe_systemd_scope() -> tuple[str | None, str]:
     """Return (systemd-run path, detail) if transient user scopes work here, else (None, reason)."""
     systemd_run = shutil.which("systemd-run")
@@ -69,19 +87,81 @@ def probe_systemd_scope() -> tuple[str | None, str]:
         return None, "systemd-run not found (macOS, container, or non-systemd Linux)"
     if not os.environ.get("XDG_RUNTIME_DIR"):
         return None, "no XDG_RUNTIME_DIR (no systemd user session, e.g. ssh/cron/container)"
-    true_bin = shutil.which("true") or "/bin/true"
     try:
-        probe = subprocess.run(
-            [systemd_run, "--user", "--scope", "--quiet", "--collect", "--", true_bin],
+        started = _scope_starts(systemd_run)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"systemd-run --user probe failed ({exc.__class__.__name__})"
+    if not started:
+        return None, "systemd user manager unreachable (systemd-run --user --scope failed)"
+    return systemd_run, "systemd-run --user --scope (cgroup v2 memory caps)"
+
+
+def configured_slice() -> tuple[str, bool]:
+    """(parent slice for run scopes, whether ``config.json`` chose it); ``""`` means switched off."""
+    cfg = load_config()
+    if "systemd_slice" in cfg:
+        return str(cfg["systemd_slice"] or ""), True
+    return DEFAULT_SLICE, False
+
+
+def _slice_unit_dirs() -> list[Path]:
+    raw = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    config_home = Path(raw) if raw and os.path.isabs(raw) else Path(os.path.expanduser("~")) / ".config"
+    return [config_home / "systemd" / "user", *SYSTEM_UNIT_DIRS]
+
+
+def slice_installed(name: str) -> bool:
+    """Whether a unit file or drop-in defines the slice, so that joining it brings real limits.
+
+    systemd calls any slice name "loaded", with or without a file, so the load state says
+    nothing. The usual directories are read first; systemd is then asked where its own copy
+    came from, which covers every other unit path and slices set up at run time.
+    """
+    for directory in _slice_unit_dirs():
+        try:
+            if (directory / name).is_file():
+                return True
+        except OSError:
+            continue
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return False
+    try:
+        shown = subprocess.run(
+            [systemctl, "--user", "show", "--property=FragmentPath", "--property=DropInPaths", "--value", "--", name],
             capture_output=True,
+            text=True,
             check=False,
             timeout=5,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"systemd-run --user probe failed ({exc.__class__.__name__})"
-    if probe.returncode != 0:
-        return None, "systemd user manager unreachable (systemd-run --user --scope failed)"
-    return systemd_run, "systemd-run --user --scope (cgroup v2 memory caps)"
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return shown.returncode == 0 and bool((shown.stdout or "").strip())
+
+
+def scope_slice(systemd_run: str) -> tuple[str, str]:
+    """(slice that run scopes join, problem); both empty when scopes stay where systemd puts them.
+
+    A slice named in ``config.json`` is always used, with no probe: a probe that fails or times
+    out must never take a run out from under the shared ceiling its operator asked for. The
+    default one is used only where it is installed, so a machine without it starts its scopes
+    exactly as before; if systemd refuses it, it is left out and reported, and the run keeps
+    its own memory caps.
+    """
+    name, explicit = configured_slice()
+    if not name:
+        return "", ""
+    if explicit:
+        return name, ""
+    if not slice_installed(name):
+        return "", ""
+    try:
+        usable = _scope_starts(systemd_run, name)
+    except (OSError, subprocess.SubprocessError):
+        usable = False
+    if not usable:
+        return "", f"systemd refused {name}: per-run memory caps only, no shared ceiling"
+    return name, ""
 
 
 def _systemd_prefix(scope_unit: str, mode: str) -> tuple[list[str], dict[str, str]]:
@@ -91,6 +171,11 @@ def _systemd_prefix(scope_unit: str, mode: str) -> tuple[list[str], dict[str, st
         return [], {"containment": "process-group", "containmentNote": detail}
     high, maximum = memory_limits(mode)
     meta = {"containment": "cgroup", "memHigh": high, "memMax": maximum, "memSwapMax": SWAP_MAX}
+    slice_name, problem = scope_slice(systemd_run)
+    if slice_name:
+        meta["slice"] = slice_name
+    elif problem:
+        meta["containmentNote"] = problem
     return (
         [
             systemd_run,
@@ -99,6 +184,7 @@ def _systemd_prefix(scope_unit: str, mode: str) -> tuple[list[str], dict[str, st
             "--quiet",
             "--collect",
             f"--unit={scope_unit}",
+            *([f"--slice={slice_name}"] if slice_name else []),
             f"--property=MemoryHigh={high}",
             f"--property=MemoryMax={maximum}",
             f"--property=MemorySwapMax={SWAP_MAX}",
@@ -310,7 +396,7 @@ def run_worker_from_spec(
     if existing.get("subagents") and session_id:
         for item in existing["subagents"]:
             tracker.subagents[str(item.get("id"))] = item
-    containment_keys = ("containment", "containmentNote", "memHigh", "memMax", "memSwapMax")
+    containment_keys = ("containment", "containmentNote", "memHigh", "memMax", "memSwapMax", "slice")
     prior = {k: v for k, v in (existing.get("metrics") or {}).items() if k not in containment_keys}
     metrics = {**prior, **mem_meta}
 
