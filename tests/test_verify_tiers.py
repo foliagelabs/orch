@@ -117,7 +117,7 @@ class TestCpuGateLock(TieredCase):
             naps.append(seconds)
             slots.close()  # slot 1 frees while slot 0 stays held
 
-        with mock.patch("orch.workspace.time.sleep", side_effect=nap):
+        with mock.patch("orch.workspace._sleep", side_effect=nap):
             with cpu_gate_lock(self.store.root) as slot:
                 self.assertEqual(slot, 1)
         self.assertEqual(naps, [workspace_module.GATE_POLL_SEC])
@@ -139,7 +139,7 @@ class TestTieredVerify(TieredCase):
     def test_tier0_runs_with_every_lock_held(self):
         self.hold_cpu_slots()
         self.held.enter_context(build_gate_lock(self.store.root, slots=1))
-        with mock.patch("orch.workspace.time.sleep", side_effect=Waited), \
+        with mock.patch("orch.workspace._sleep", side_effect=Waited), \
              mock.patch("orch.supervisor.cpu_gate_lock") as cpu, \
              mock.patch("orch.supervisor.build_gate_lock") as gpu:
             gate = verify_run(self.store, "test", tier=0)
@@ -151,7 +151,7 @@ class TestTieredVerify(TieredCase):
     def test_tier1_tier2_and_unstated_wait_for_a_cpu_slot(self):
         self.hold_cpu_slots()
         for tier in (1, 2, None):
-            with self.subTest(tier=tier), mock.patch("orch.workspace.time.sleep", side_effect=Waited):
+            with self.subTest(tier=tier), mock.patch("orch.workspace._sleep", side_effect=Waited):
                 with self.assertRaises(Waited):
                     verify_run(self.store, "test", tier=tier)
                 self.assertEqual(self.run_doc()["gate"], {})
@@ -183,7 +183,7 @@ class TestTieredVerify(TieredCase):
 
     def test_cpu_gate_does_not_wait_for_the_gpu_slot(self):
         self.held.enter_context(build_gate_lock(self.store.root, slots=1))
-        with mock.patch("orch.workspace.time.sleep", side_effect=Waited):
+        with mock.patch("orch.workspace._sleep", side_effect=Waited):
             self.assertEqual(verify_run(self.store, "test", tier=2)["status"], "pass")
 
     def test_gpu_gate_holds_the_single_slot_and_a_cpu_slot(self):
@@ -459,7 +459,7 @@ class TestOneVerifyPerRun(TieredCase):
         self.hold_cpu_slots()
         with verify_run_lock(self.store.root, "test"):
             # Refused at once, before any wait for a CPU slot.
-            with mock.patch("orch.workspace.time.sleep", side_effect=Waited):
+            with mock.patch("orch.workspace._sleep", side_effect=Waited):
                 with self.assertRaisesRegex(ValueError, "is being verified"):
                     verify_run(self.store, "test", tier=2)
         # While a verify waits for a slot, it holds the run: a second one is refused.
@@ -471,7 +471,7 @@ class TestOneVerifyPerRun(TieredCase):
             seen.append(self.run_doc()["gate"])
             self.held.close()
 
-        with mock.patch("orch.workspace.time.sleep", side_effect=nap):
+        with mock.patch("orch.workspace._sleep", side_effect=nap):
             self.assertEqual(verify_run(self.store, "test", tier=2)["status"], "pass")
         self.assertEqual(seen, [{}])
 
@@ -583,7 +583,7 @@ class TestRecordStatus(TieredCase):
     def test_recorded_without_any_build_lock(self):
         self.hold_cpu_slots()
         self.held.enter_context(build_gate_lock(self.store.root, slots=1))
-        with self.github([self.status()]), mock.patch("orch.workspace.time.sleep", side_effect=Waited):
+        with self.github([self.status()]), mock.patch("orch.workspace._sleep", side_effect=Waited):
             self.assertEqual(record_status_run(self.store, "test", repo="acme/app")["status"], "pass")
 
     def test_tier_comes_from_the_description_or_the_flag(self):
